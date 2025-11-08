@@ -436,6 +436,11 @@ export function App() {
         await fetchUserStats();
       }
       showToast("Files uploaded successfully!", true);
+
+      // Navigate to library after successful upload
+      setTimeout(() => {
+        setActivePage("library");
+      }, 1000);
     } catch (error) {
       if (error instanceof Error) {
         setUploadError(error.message);
@@ -1144,6 +1149,15 @@ export function App() {
     <div className="container" style={{ marginTop: "20px" }}>
       <div className="row">
         <div className="col s12 l8 offset-l2">
+          <div style={{ marginBottom: "20px" }}>
+            <button
+              className="btn waves-effect waves-light grey"
+              onClick={() => setActivePage("library")}
+            >
+              <i className="material-icons left">arrow_back</i>
+              Back to Library
+            </button>
+          </div>
           <div className="card">
             <div className="card-content">
               <span className="card-title">Upload Files</span>
