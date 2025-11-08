@@ -1,0 +1,26 @@
+/* Minimal global styles - Materialize handles most */
+html {
+  font-size: 16px;
+}
+
+body {
+  margin: 0;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+/* Materialize overrides */
+.material-icons {
+  vertical-align: middle;
+}
+
+/* Fix for proper sticky footer */
+body {
+  display: flex;
+  min-height: 100vh;
+  flex-direction: column;
+}
+
+main {
+  flex: 1 0 auto;
+}

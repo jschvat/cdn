@@ -1,0 +1,7 @@
+CREATE TABLE files (
+    id SERIAL PRIMARY KEY,
+    filename VARCHAR NOT NULL,
+    filepath VARCHAR NOT NULL UNIQUE,
+    checksum VARCHAR NOT NULL UNIQUE,
+    uploaded_at TIMESTAMP NOT NULL DEFAULT NOW()
+);

@@ -1,0 +1,1 @@
+ALTER TABLE files ALTER COLUMN uploaded_at TYPE TIMESTAMP USING uploaded_at AT TIME ZONE 'UTC';

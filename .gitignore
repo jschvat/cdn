@@ -1,0 +1,71 @@
+# Rust
+/target/
+**/target/
+**/*.rs.bk
+*.pdb
+
+# Cargo lock files (uncomment if you want to commit them)
+# Cargo.lock
+
+# Environment files
+.env
+**/.env
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Uploads and cache
+uploads/
+**/uploads/
+cache/
+**/cache/
+edge-cache/
+**/edge-cache/
+storage/
+**/storage/
+storage1/
+storage2/
+queue/
+**/queue/
+
+# Logs
+*.log
+
+# Database
+*.db
+*.sqlite
+*.sqlite3
+
+# Temporary files
+tmp/
+temp/
+
+# GeoIP data
+geodns/GeoLite2-City.mmdb
+geodns/*.mmdb
+
+# Build artifacts
+*.exe
+*.dll
+*.so
+*.dylib
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+frontend/package-lock.json
+frontend/yarn.lock
+frontend/pnpm-lock.yaml
+
+# Documentation builds
+docs/_build/
+site/
