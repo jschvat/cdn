@@ -18,11 +18,10 @@ use image::codecs::webp::WebPEncoder;
 use image::imageops::FilterType;
 use image::{ColorType, DynamicImage, GenericImageView, ImageEncoder, ImageReader};
 use mime::Mime;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::env;
 use std::io::{Cursor, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -41,26 +40,9 @@ use crate::models::{
 };
 use crate::notification::{self, NotificationService};
 use crate::schema::{files, image_variants, short_links};
-
-#[derive(Deserialize)]
-pub struct SubscribeRequest {
-    pub url: String,
-}
-
-
-#[derive(Debug, Default, Deserialize)]
-pub struct UploadQuery {
-    variants: Option<String>,
-}
-
-#[derive(Deserialize)]
-pub struct RegisterRequest { email: String, password: String }
-#[derive(Deserialize)]
-pub struct LoginRequest { email: String, password: String }
-#[derive(Deserialize)]
-pub struct RefreshRequest { refresh_token: String }
-#[derive(Serialize)]
-pub struct AuthResponse { access_token: String, refresh_token: String }
+use crate::types::*;
+use crate::types::config::*;
+use crate::types::internal::FileChanges;
 
 fn can_read_file(rec: &File, user_id: Option<i32>) -> bool {
     // visibility: 0 private, 1 unlisted, 2 public
@@ -85,355 +67,6 @@ fn auth_user_id(req: &HttpRequest) -> Option<i32> {
         .and_then(|s| s.strip_prefix("Bearer "))
         .and_then(|t| crate::auth::verify_access(t).ok())
         .map(|c| c.sub)
-}
-
-#[derive(Clone)]
-pub struct AppConfig {
-    uploads_root: PathBuf,
-    images_path: PathBuf,
-    videos_path: PathBuf,
-    audio_path: PathBuf,
-    documents_path: PathBuf,
-    code_path: PathBuf,
-    archives_path: PathBuf,
-    pdfs_path: PathBuf,
-    others_path: PathBuf,
-    max_upload_bytes: usize,
-    rate_limit_per_second: u32,
-    rate_limit_burst: u32,
-    cache_max_age_seconds: u32,
-    object_storage: Option<Arc<ObjectStorageConfig>>,
-    cors_allowed_origin: String,
-    object_storage_queue_dir: Option<PathBuf>,
-    public_base_url: Option<String>,
-    admin_token: Option<String>,
-    image_web_presets: Vec<ResizePreset>,
-    enable_webp_lossy: bool,
-    webp_quality: u8,
-    enable_avif: bool,
-    avif_quality: u8,
-    video_presets: Vec<VideoPreset>,
-    audio_presets: Vec<AudioPreset>,
-    ffmpeg_path: PathBuf,
-    storage_nodes: Vec<String>,
-}
-
-impl AppConfig {
-    pub fn from_env() -> Self {
-        fn env_path(key: &str, default: PathBuf) -> PathBuf {
-            env::var(key).map(PathBuf::from).unwrap_or(default)
-        }
-
-        let uploads_root = uploads_root();
-        let max_upload_bytes = env::var("MAX_UPLOAD_BYTES")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(50 * 1024 * 1024); // 50 MiB default
-        let rate_limit_per_second = env::var("RATE_LIMIT_PER_SECOND")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(20);
-        let rate_limit_burst = env::var("RATE_LIMIT_BURST")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(rate_limit_per_second * 2);
-        let cache_max_age_seconds = env::var("CACHE_MAX_AGE_SECONDS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(604_800); // one week
-        let cors_allowed_origin =
-            env::var("CORS_ALLOW_ORIGIN").unwrap_or_else(|_| "http://localhost:5173".to_string());
-        let object_storage_queue_dir = env::var("OBJECT_STORAGE_QUEUE_DIR").ok().map(PathBuf::from);
-        let public_base_url = env::var("PUBLIC_BASE_URL").ok();
-        let admin_token = env::var("ADMIN_TOKEN").ok();
-        let image_web_presets = env::var("IMAGE_WEB_PRESETS")
-            .ok()
-            .and_then(|raw| parse_resize_presets(&raw))
-            .unwrap_or_else(default_web_presets);
-        let video_presets = env::var("VIDEO_PRESETS")
-            .ok()
-            .and_then(|raw| parse_video_presets(&raw))
-            .unwrap_or_else(default_video_presets);
-        let audio_presets = env::var("AUDIO_PRESETS")
-            .ok()
-            .and_then(|raw| parse_audio_presets(&raw))
-            .unwrap_or_else(default_audio_presets);
-        let ffmpeg_path =
-            PathBuf::from(env::var("FFMPEG_PATH").unwrap_or_else(|_| "ffmpeg".to_string()));
-        let enable_webp_lossy = env::var("ENABLE_WEBP_LOSSY")
-            .ok()
-            .and_then(|v| v.parse::<bool>().ok())
-            .unwrap_or(true);
-        let webp_quality = env::var("WEBP_QUALITY")
-            .ok()
-            .and_then(|v| v.parse::<u8>().ok())
-            .unwrap_or(80);
-        let enable_avif = env::var("ENABLE_AVIF")
-            .ok()
-            .and_then(|v| v.parse::<bool>().ok())
-            .unwrap_or(true);
-        let avif_quality = env::var("AVIF_QUALITY")
-            .ok()
-            .and_then(|v| v.parse::<u8>().ok())
-            .unwrap_or(50);
-
-        let storage_nodes = env::var("STORAGE_NODES")
-            .map(|s| s.split(',').map(|s| s.trim().to_string()).collect())
-            .unwrap_or_else(|_| Vec::new());
-
-        let object_storage = ObjectStorageConfig::from_env().map(Arc::new);
-
-        Self {
-            uploads_root: uploads_root.clone(),
-            images_path: env_path("UPLOAD_PATH_IMAGES", uploads_root.join("images")),
-            videos_path: env_path("UPLOAD_PATH_VIDEOS", uploads_root.join("videos")),
-            audio_path: env_path("UPLOAD_PATH_AUDIO", uploads_root.join("audio")),
-            documents_path: env_path("UPLOAD_PATH_DOCUMENTS", uploads_root.join("documents")),
-            code_path: env_path("UPLOAD_PATH_CODE", uploads_root.join("code")),
-            archives_path: env_path("UPLOAD_PATH_ARCHIVES", uploads_root.join("archives")),
-            pdfs_path: env_path("UPLOAD_PATH_PDFS", uploads_root.join("pdfs")),
-            others_path: env_path("UPLOAD_PATH_OTHERS", uploads_root.join("others")),
-            max_upload_bytes,
-            rate_limit_per_second,
-            rate_limit_burst,
-            cache_max_age_seconds,
-            object_storage,
-            cors_allowed_origin,
-            object_storage_queue_dir,
-            public_base_url,
-            admin_token,
-            image_web_presets,
-            video_presets,
-            audio_presets,
-            ffmpeg_path,
-            enable_webp_lossy,
-            webp_quality,
-            enable_avif,
-            avif_quality,
-            storage_nodes,
-        }
-    }
-
-    pub fn uploads_root(&self) -> &Path {
-        &self.uploads_root
-    }
-
-    pub fn ensure_base_dirs(&self) -> std::io::Result<()> {
-        for path in [
-            &self.uploads_root,
-            &self.images_path,
-            &self.videos_path,
-            &self.audio_path,
-            &self.documents_path,
-            &self.code_path,
-            &self.archives_path,
-            &self.pdfs_path,
-            &self.others_path,
-        ] {
-            std::fs::create_dir_all(path)?;
-        }
-
-        for path in [
-            self.images_path.join("thumbnails"),
-            self.images_path.join("web_optimized"),
-            self.images_path.join("webp"),
-            self.images_path.join("avif"),
-        ] {
-            std::fs::create_dir_all(path)?;
-        }
-
-        if let Some(queue_dir) = &self.object_storage_queue_dir {
-            std::fs::create_dir_all(queue_dir)?;
-        }
-
-        Ok(())
-    }
-
-    pub fn max_upload_bytes(&self) -> usize {
-        self.max_upload_bytes
-    }
-
-    pub fn rate_limit_per_second(&self) -> u32 {
-        self.rate_limit_per_second
-    }
-
-    pub fn rate_limit_burst(&self) -> u32 {
-        self.rate_limit_burst
-    }
-
-    pub fn object_storage_handle(&self) -> Option<Arc<ObjectStorageConfig>> {
-        self.object_storage.as_ref().cloned()
-    }
-
-    pub fn cache_control_value(&self) -> String {
-        format!("public, max-age={}, immutable", self.cache_max_age_seconds)
-    }
-
-    pub fn cors_allowed_origin(&self) -> &str {
-        &self.cors_allowed_origin
-    }
-
-    fn image_web_presets(&self) -> &[ResizePreset] {
-        &self.image_web_presets
-    }
-    fn enable_webp_lossy(&self) -> bool {
-        self.enable_webp_lossy
-    }
-    fn webp_quality(&self) -> u8 {
-        self.webp_quality
-    }
-    fn enable_avif(&self) -> bool {
-        self.enable_avif
-    }
-    fn avif_quality(&self) -> u8 {
-        self.avif_quality
-    }
-
-    fn video_presets(&self) -> &[VideoPreset] {
-        &self.video_presets
-    }
-
-    fn audio_presets(&self) -> &[AudioPreset] {
-        &self.audio_presets
-    }
-
-    fn ffmpeg_path(&self) -> &Path {
-        &self.ffmpeg_path
-    }
-
-    fn object_storage_queue_dir(&self) -> Option<&Path> {
-        self.object_storage_queue_dir.as_deref()
-    }
-
-    fn public_base_url(&self) -> Option<&str> {
-        self.public_base_url.as_deref()
-    }
-
-    fn admin_token(&self) -> Option<&str> {
-        self.admin_token.as_deref()
-    }
-
-    pub fn storage_dir_for(&self, mime_type: Option<&Mime>, key: &str) -> PathBuf {
-        let base = self.base_path_for(mime_type);
-        hashed_subdirectory(base, key)
-    }
-
-    pub fn image_derivative_dirs(&self, key: &str) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
-        let thumb = hashed_subdirectory(&self.images_path.join("thumbnails"), key);
-        let web = hashed_subdirectory(&self.images_path.join("web_optimized"), key);
-        let webp = hashed_subdirectory(&self.images_path.join("webp"), key);
-        let avif = hashed_subdirectory(&self.images_path.join("avif"), key);
-        (thumb, web, webp, avif)
-    }
-
-    fn base_path_for(&self, mime_type: Option<&Mime>) -> &PathBuf {
-        match mime_type {
-            Some(mime) => {
-                let type_str = mime.type_().as_str();
-                let subtype_str = mime.subtype().as_str();
-
-                match type_str {
-                    "image" => &self.images_path,
-                    "video" => &self.videos_path,
-                    "audio" => &self.audio_path,
-                    "text" => {
-                        if subtype_str.starts_with("x-") {
-                            &self.code_path
-                        } else {
-                            &self.documents_path
-                        }
-                    }
-                    "application" => {
-                        if subtype_str == "pdf" {
-                            &self.pdfs_path
-                        } else if matches!(
-                            subtype_str,
-                            "zip"
-                                | "x-7z-compressed"
-                                | "x-tar"
-                                | "x-rar-compressed"
-                                | "gzip"
-                                | "x-bzip2"
-                                | "x-bzip"
-                                | "x-xz"
-                        ) {
-                            &self.archives_path
-                        } else if matches!(
-                            subtype_str,
-                            "javascript"
-                                | "x-javascript"
-                                | "x-python"
-                                | "x-python-code"
-                                | "x-rust"
-                                | "x-rustsrc"
-                                | "x-go"
-                                | "x-java"
-                                | "x-java-source"
-                                | "x-c"
-                                | "x-c++"
-                                | "x-shellscript"
-                                | "x-sh"
-                        ) || subtype_str.starts_with("x-code")
-                        {
-                            &self.code_path
-                        } else {
-                            &self.others_path
-                        }
-                    }
-                    _ => &self.others_path,
-                }
-            }
-            None => &self.others_path,
-        }
-    }
-}
-
-#[derive(Clone)]
-pub struct ObjectStorageConfig {
-    bucket: String,
-    endpoint: Option<String>,
-    region: Option<String>,
-    access_key: Option<String>,
-    secret_key: Option<String>,
-    prefix: Option<String>,
-}
-
-impl ObjectStorageConfig {
-    fn from_env() -> Option<Self> {
-        let bucket = env::var("OBJECT_STORAGE_BUCKET").ok()?;
-        Some(Self {
-            bucket,
-            endpoint: env::var("OBJECT_STORAGE_ENDPOINT").ok(),
-            region: env::var("OBJECT_STORAGE_REGION").ok(),
-            access_key: env::var("OBJECT_STORAGE_ACCESS_KEY").ok(),
-            secret_key: env::var("OBJECT_STORAGE_SECRET_KEY").ok(),
-            prefix: env::var("OBJECT_STORAGE_PREFIX").ok(),
-        })
-    }
-
-    pub fn bucket(&self) -> &str {
-        &self.bucket
-    }
-}
-
-pub fn uploads_root() -> PathBuf {
-    PathBuf::from(env::var("UPLOAD_ROOT").unwrap_or_else(|_| "./uploads".to_string()))
-}
-
-fn hashed_subdirectory(base: &Path, key: &str) -> PathBuf {
-    let mut result = base.to_path_buf();
-    let mut filtered = key.chars().filter(|c| c.is_ascii_hexdigit());
-    let bucket_one: String = filtered.by_ref().take(2).collect();
-    let bucket_two: String = filtered.by_ref().take(2).collect();
-
-    if bucket_one.len() == 2 {
-        result.push(bucket_one);
-    }
-    if bucket_two.len() == 2 {
-        result.push(bucket_two);
-    }
-
-    result
 }
 
 type DynError = Box<dyn std::error::Error + Send + Sync>;
@@ -686,186 +319,6 @@ pub async fn me(_auth: UserAuth, pool: web::Data<Pool<ConnectionManager<PgConnec
     }
 }
 
-#[derive(Clone, Debug)]
-struct ResizePreset {
-    label: String,
-    max_width: u32,
-    max_height: u32,
-    quality: u8,
-}
-
-fn thumbnail_preset() -> ResizePreset {
-    ResizePreset {
-        label: "thumb-128".to_string(),
-        max_width: 128,
-        max_height: 128,
-        quality: 90,
-    }
-}
-
-fn default_web_presets() -> Vec<ResizePreset> {
-    vec![
-        ResizePreset {
-            label: "web-1920".to_string(),
-            max_width: 1920,
-            max_height: 1080,
-            quality: 82,
-        },
-        ResizePreset {
-            label: "web-1280".to_string(),
-            max_width: 1280,
-            max_height: 720,
-            quality: 80,
-        },
-        ResizePreset {
-            label: "web-800".to_string(),
-            max_width: 800,
-            max_height: 600,
-            quality: 78,
-        },
-    ]
-}
-
-#[derive(Clone, Debug)]
-struct VideoPreset {
-    label: String,
-    width: u32,
-    max_height: u32,
-    crf: u8,
-    audio_bitrate_kbps: u32,
-}
-
-fn default_video_presets() -> Vec<VideoPreset> {
-    vec![
-        VideoPreset {
-            label: "video-1080p".to_string(),
-            width: 1920,
-            max_height: 1080,
-            crf: 22,
-            audio_bitrate_kbps: 160,
-        },
-        VideoPreset {
-            label: "video-720p".to_string(),
-            width: 1280,
-            max_height: 720,
-            crf: 23,
-            audio_bitrate_kbps: 128,
-        },
-    ]
-}
-
-#[derive(Clone, Debug)]
-struct AudioPreset {
-    label: String,
-    bitrate_kbps: u32,
-}
-
-fn default_audio_presets() -> Vec<AudioPreset> {
-    vec![AudioPreset {
-        label: "audio-192k".to_string(),
-        bitrate_kbps: 192,
-    }]
-}
-
-fn parse_resize_presets(raw: &str) -> Option<Vec<ResizePreset>> {
-    let mut presets = Vec::new();
-    for chunk in raw.split(',') {
-        let chunk = chunk.trim();
-        if chunk.is_empty() {
-            continue;
-        }
-
-        // Expected format: label:WIDTHxHEIGHT@QUALITY
-        let (label_part, rest) = chunk.split_once(':')?;
-        let (dim_part, quality_part) = rest.split_once('@').unwrap_or((rest, "80"));
-        let (w_str, h_str) = dim_part.split_once('x')?;
-
-        let max_width: u32 = w_str.trim().parse().ok()?;
-        let max_height: u32 = h_str.trim().parse().ok()?;
-        if max_width == 0 || max_height == 0 {
-            return None;
-        }
-
-        let quality: u8 = quality_part.trim().parse().ok()?;
-        presets.push(ResizePreset {
-            label: label_part.trim().to_owned(),
-            max_width,
-            max_height,
-            quality,
-        });
-    }
-
-    if presets.is_empty() {
-        None
-    } else {
-        Some(presets)
-    }
-}
-
-fn parse_video_presets(raw: &str) -> Option<Vec<VideoPreset>> {
-    let mut presets = Vec::new();
-    for chunk in raw.split(',') {
-        let chunk = chunk.trim();
-        if chunk.is_empty() {
-            continue;
-        }
-
-        let (label_part, rest) = chunk.split_once(':')?;
-        let (dim_part, tail) = rest.split_once('@').unwrap_or((rest, "22"));
-        let (width_str, height_str) = dim_part.split_once('x')?;
-        let (crf_part, audio_part) = tail.split_once(':').unwrap_or((tail, "160"));
-
-        let width: u32 = width_str.trim().parse().ok()?;
-        let max_height: u32 = height_str.trim().parse().ok()?;
-        if width == 0 || max_height == 0 {
-            return None;
-        }
-        let crf: u8 = crf_part.trim().parse().ok()?;
-        let audio_bitrate_kbps: u32 = audio_part.trim().parse().ok()?;
-
-        presets.push(VideoPreset {
-            label: label_part.trim().to_owned(),
-            width,
-            max_height,
-            crf,
-            audio_bitrate_kbps,
-        });
-    }
-
-    if presets.is_empty() {
-        None
-    } else {
-        Some(presets)
-    }
-}
-
-fn parse_audio_presets(raw: &str) -> Option<Vec<AudioPreset>> {
-    let mut presets = Vec::new();
-    for chunk in raw.split(',') {
-        let chunk = chunk.trim();
-        if chunk.is_empty() {
-            continue;
-        }
-
-        let (label_part, bitrate_part) = chunk.split_once(':').unwrap_or((chunk, "192"));
-        let bitrate_kbps: u32 = bitrate_part.trim().parse().ok()?;
-        if bitrate_kbps == 0 {
-            return None;
-        }
-
-        presets.push(AudioPreset {
-            label: label_part.trim().to_owned(),
-            bitrate_kbps,
-        });
-    }
-
-    if presets.is_empty() {
-        None
-    } else {
-        Some(presets)
-    }
-}
-
 #[derive(Debug, Clone)]
 struct ImageVariant {
     label: String,
@@ -946,7 +399,7 @@ async fn generate_image_derivatives(
     task::spawn_blocking(move || -> DynResult<ImageDerivatives> {
         let image = ImageReader::open(&original_path)?.decode()?;
 
-        let thumbnail_preset = thumbnail_preset();
+        let thumbnail_preset = crate::types::config::thumbnail_preset();
         let thumbnail_variant = create_png_variant(&image, &thumbnail_preset)?;
 
         let mut web_variants = Vec::new();
@@ -1537,10 +990,10 @@ async fn spawn_object_storage_upload(
         let job_id = Uuid::new_v4();
         let payload = json!({
             "bucket": storage.bucket(),
-            "endpoint": storage.endpoint.as_deref(),
-            "region": storage.region.as_deref(),
-            "prefix": storage.prefix.as_deref(),
-            "access_key": storage.access_key.as_deref(),
+            "endpoint": storage.endpoint(),
+            "region": storage.region(),
+            "prefix": storage.prefix(),
+            "access_key": storage.access_key(),
             "checksum": job.checksum,
             "remote_key": job.remote_key,
             "local_path": job.local_path.display().to_string(),
@@ -1569,11 +1022,11 @@ async fn spawn_object_storage_upload(
 
     info!(
         bucket = storage.bucket(),
-        endpoint = storage.endpoint.as_deref().unwrap_or_default(),
-        region = storage.region.as_deref().unwrap_or_default(),
-        prefix = storage.prefix.as_deref().unwrap_or_default(),
-        access_key = storage.access_key.as_deref().unwrap_or_default(),
-        has_secret = storage.secret_key.as_ref().map(|_| true).unwrap_or(false),
+        endpoint = storage.endpoint().unwrap_or_default(),
+        region = storage.region().unwrap_or_default(),
+        prefix = storage.prefix().unwrap_or_default(),
+        access_key = storage.access_key().unwrap_or_default(),
+        has_secret = storage.secret_key().is_some(),
         key = %job.remote_key,
         path = %job.local_path.display(),
         checksum = %job.checksum,
@@ -1589,62 +1042,6 @@ struct UploadSummary {
     deduplicated: Vec<File>,
     errors: Vec<String>,
     variants: Vec<VariantSummary>,
-}
-
-#[derive(Deserialize)]
-pub struct FileListQuery {
-    mine: Option<bool>,
-}
-
-#[derive(Serialize)]
-struct FileSummary {
-    id: i32,
-    filename: String,
-    uploaded_at: chrono::DateTime<Utc>,
-    visibility: i16,
-    thumbnail_filepath: Option<String>,
-    web_optimized_filepath: Option<String>,
-    compressed_filepath: Option<String>,
-}
-
-#[derive(Serialize)]
-struct VariantSummary {
-    file_id: i32,
-    kind: String,
-    label: String,
-    filepath: String,
-    width: u32,
-    height: u32,
-    mime: String,
-}
-
-#[derive(Deserialize)]
-pub struct CreateShortLinkRequest {
-    variant_label: Option<String>,
-    variant_id: Option<i32>,
-    expires_in_seconds: Option<u64>,
-}
-
-#[derive(Serialize)]
-struct ShortLinkResponse {
-    slug: String,
-    url: String,
-    target_kind: String,
-    target_label: Option<String>,
-    expires_at: Option<chrono::DateTime<Utc>>,
-}
-
-#[derive(Deserialize)]
-pub struct UpdateFileRequest {
-    filename: Option<String>,
-    visibility: Option<i16>,
-}
-
-#[derive(AsChangeset, Default, Clone)]
-#[diesel(table_name = files)]
-struct FileChanges<'a> {
-    filename: Option<&'a str>,
-    visibility: Option<i16>,
 }
 
 #[derive(Serialize)]
@@ -2174,12 +1571,6 @@ pub async fn list_variants(
         Ok(Err(message)) => HttpResponse::InternalServerError().body(message),
         Err(_) => HttpResponse::InternalServerError().body("Blocking error retrieving variants"),
     }
-}
-
-#[derive(Deserialize)]
-pub struct ResolveQuery {
-    format: Option<String>,
-    size: Option<String>,
 }
 
 pub async fn resolve_best_variant(

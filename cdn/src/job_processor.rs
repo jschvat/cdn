@@ -1,4 +1,4 @@
-use crate::handlers::AppConfig;
+use crate::types::AppConfig;
 use crate::models::{File};
 use diesel::prelude::*;
 use diesel::r2d2::{ConnectionManager, Pool};

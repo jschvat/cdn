@@ -4,6 +4,7 @@ mod cache;
 mod handlers;
 mod models;
 mod schema;
+mod types;
 pub mod job_processor;
 pub mod notification;
 
@@ -37,7 +38,7 @@ async fn main() -> std::io::Result<()> {
     }
 
     let pool = db::establish_connection();
-    let app_config = handlers::AppConfig::from_env();
+    let app_config = types::AppConfig::from_env();
     if let Err(e) = app_config.ensure_base_dirs() {
         eprintln!("Failed to ensure upload directories exist: {e}");
     }
