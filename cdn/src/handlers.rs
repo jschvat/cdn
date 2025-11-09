@@ -2536,24 +2536,59 @@ pub async fn resolve_short_link(
     }
 
     let file = file.ok_or_else(|| error::ErrorNotFound("File not found"))?;
-    let original_path = PathBuf::from(&file.filepath);
-    let named_file = NamedFile::open_async(&original_path)
-        .await
-        .map_err(|_| error::ErrorNotFound("File not found"))?;
 
-    let disposition = ContentDisposition {
-        disposition: DispositionType::Attachment,
-        parameters: vec![DispositionParam::Filename(file.filename.clone())],
-    };
+    // Query file locations from storage nodes
+    let checksum = file.checksum.clone();
+    let pool_clone = pool.clone();
+    let locations: Result<Vec<FileLocation>, _> = web::block(move || {
+        let mut conn = pool_clone.get().map_err(|e| e.to_string())?;
+        crate::schema::file_locations::table
+            .filter(crate::schema::file_locations::file_checksum.eq(&checksum))
+            .select(FileLocation::as_select())
+            .load::<FileLocation>(&mut conn)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())
+    .and_then(|res| res);
 
-    let response = named_file
-        .set_content_disposition(disposition)
-        .use_last_modified(true)
-        .use_etag(true)
-        .respond_to(&req)
-        .map_into_boxed_body();
+    match locations {
+        Ok(locs) if !locs.is_empty() => {
+            let location = locs.get(rand::random::<usize>() % locs.len()).unwrap();
+            let storage_url = format!("{}/chunks/{}", location.storage_node_url, file.checksum);
 
-    Ok(response)
+            // Proxy the file from storage node with proper MIME type and inline disposition
+            let client = reqwest::Client::new();
+            let response = client.get(&storage_url)
+                .send()
+                .await
+                .map_err(|e| error::ErrorInternalServerError(format!("Failed to fetch from storage node: {}", e)))?;
+
+            if !response.status().is_success() {
+                return Ok(HttpResponse::NotFound().body("File not found on storage node"));
+            }
+
+            // Determine MIME type from filename
+            let mime_type = mime_guess::from_path(&file.filename)
+                .first_or_octet_stream()
+                .to_string();
+
+            // Stream the response with proper headers
+            let mut http_response = HttpResponse::Ok();
+            http_response.content_type(mime_type);
+            http_response.insert_header(("Content-Disposition", format!("inline; filename=\"{}\"", file.filename)));
+
+            let bytes = response.bytes()
+                .await
+                .map_err(|e| error::ErrorInternalServerError(format!("Failed to read response: {}", e)))?;
+
+            Ok(http_response.body(bytes))
+        }
+        _ => {
+            error!("No storage locations found for file checksum: {}", file.checksum);
+            Ok(HttpResponse::NotFound().body("File not found on any storage node"))
+        }
+    }
 }
 
 pub async fn list_short_links(

@@ -12,6 +12,16 @@ main {
 /* Navbar fixes */
 nav .brand-logo {
   font-weight: 600;
+  cursor: pointer;
+}
+
+/* Active navigation item */
+nav ul li.active {
+  background-color: rgba(255, 255, 255, 0.1);
+}
+
+nav ul li.active a {
+  font-weight: 600;
 }
 
 /* Sidenav styling */

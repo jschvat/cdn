@@ -115,8 +115,8 @@ export function App() {
 
   // Short links state
   const [shortLinksCache, setShortLinksCache] = useState<Record<number, ShortLinkInfo[]>>({});
-  const [shortLinksLoadingId, setShortLinksLoadingId] = useState<number | null>(null);
-  const [shortLinksError, setShortLinksError] = useState<string | null>(null);
+  const [, setShortLinksLoadingId] = useState<number | null>(null);
+  const [, setShortLinksError] = useState<string | null>(null);
   const [expandedFileId, setExpandedFileId] = useState<number | null>(null);
 
   // Variants state
@@ -645,9 +645,7 @@ export function App() {
     }
   }, [showToast]);
 
-  const handleDownloadFile = useCallback((fileId: number) => {
-    window.open(`${apiBase}/files/${fileId}`, "_blank");
-  }, []);
+  // Removed unused handleDownloadFile - images open directly in library
 
   const handleDragOver = useCallback((e: React.DragEvent) => {
     e.preventDefault();
@@ -910,23 +908,36 @@ export function App() {
             <div key={file.id} className="col s12 m6 l4">
               <div className="card hoverable">
                 <div className="card-image">
-                  {file.thumbnail_filepath && isImage(file.filename) ? (
+                  {isImage(file.filename) ? (
                     <img
-                      src={`${apiBase}/media/${file.thumbnail_filepath}`}
+                      src={`${apiBase}/files/${file.id}`}
                       alt={file.filename}
-                      style={{ height: "200px", objectFit: "cover" }}
+                      style={{ height: "200px", objectFit: "cover", width: "100%" }}
+                      onError={(e) => {
+                        // Fallback to icon if image fails to load
+                        e.currentTarget.style.display = 'none';
+                        if (e.currentTarget.nextElementSibling) {
+                          (e.currentTarget.nextElementSibling as HTMLElement).style.display = 'flex';
+                        }
+                      }}
                     />
-                  ) : (
-                    <div style={{
-                      height: "200px",
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "center",
-                      backgroundColor: "#f5f5f5"
-                    }}>
-                      <i className="material-icons grey-text" style={{ fontSize: "80px" }}>insert_drive_file</i>
-                    </div>
-                  )}
+                  ) : null}
+                  <div style={{
+                    height: "200px",
+                    display: isImage(file.filename) ? "none" : "flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    backgroundColor: "#f5f5f5"
+                  }}>
+                    <i className="material-icons grey-text" style={{ fontSize: "80px" }}>
+                      {isImage(file.filename) ? "image" :
+                       file.filename.match(/\.(mp4|avi|mov|wmv|flv|webm)$/i) ? "videocam" :
+                       file.filename.match(/\.(mp3|wav|ogg|m4a|flac)$/i) ? "audiotrack" :
+                       file.filename.match(/\.(pdf)$/i) ? "picture_as_pdf" :
+                       file.filename.match(/\.(zip|rar|7z|tar|gz)$/i) ? "folder_zip" :
+                       "insert_drive_file"}
+                    </i>
+                  </div>
                 </div>
                 <div className="card-content">
                   <span className="card-title truncate" title={file.filename}>{file.filename}</span>
@@ -1149,15 +1160,6 @@ export function App() {
     <div className="container" style={{ marginTop: "20px" }}>
       <div className="row">
         <div className="col s12 l8 offset-l2">
-          <div style={{ marginBottom: "20px" }}>
-            <button
-              className="btn waves-effect waves-light grey"
-              onClick={() => setActivePage("library")}
-            >
-              <i className="material-icons left">arrow_back</i>
-              Back to Library
-            </button>
-          </div>
           <div className="card">
             <div className="card-content">
               <span className="card-title">Upload Files</span>
@@ -1410,18 +1412,44 @@ export function App() {
       {/* Navbar */}
       <nav className="deep-purple darken-2" style={{ position: "fixed", top: 0, zIndex: 1000 }}>
         <div className="nav-wrapper">
-          <a href="#!" className="brand-logo" style={{ paddingLeft: "20px" }}>
+          <a href="#!" onClick={() => setActivePage(user ? "dashboard" : "account")} className="brand-logo" style={{ paddingLeft: "20px" }}>
             <i className="material-icons left">cloud</i>
             Media CDN
           </a>
           <a href="#!" data-target="mobile-nav" className="sidenav-trigger">
             <i className="material-icons">menu</i>
           </a>
+
+          {/* Navigation Links - Desktop */}
+          {user && (
+            <ul className="left hide-on-med-and-down" style={{ marginLeft: "200px" }}>
+              <li className={activePage === "dashboard" ? "active" : ""}>
+                <a href="#!" onClick={() => setActivePage("dashboard")} className="waves-effect">
+                  <i className="material-icons left">dashboard</i>
+                  Dashboard
+                </a>
+              </li>
+              <li className={activePage === "library" ? "active" : ""}>
+                <a href="#!" onClick={() => setActivePage("library")} className="waves-effect">
+                  <i className="material-icons left">perm_media</i>
+                  Library
+                </a>
+              </li>
+              <li className={activePage === "upload" ? "active" : ""}>
+                <a href="#!" onClick={() => setActivePage("upload")} className="waves-effect">
+                  <i className="material-icons left">cloud_upload</i>
+                  Upload
+                </a>
+              </li>
+            </ul>
+          )}
+
+          {/* User Menu - Desktop */}
           <ul className="right hide-on-med-and-down" style={{ paddingRight: "20px" }}>
             {user ? (
               <>
-                <li>
-                  <a href="#!" className="waves-effect">
+                <li className={activePage === "account" ? "active" : ""}>
+                  <a href="#!" onClick={() => setActivePage("account")} className="waves-effect">
                     <i className="material-icons left">account_circle</i>
                     {user.email}
                   </a>
