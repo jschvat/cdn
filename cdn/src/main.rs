@@ -1,7 +1,9 @@
-mod db;
+mod analytics;
 mod auth;
 mod cache;
+mod db;
 mod handlers;
+mod health_monitor;
 mod models;
 mod schema;
 mod types;
@@ -22,6 +24,7 @@ use crate::job_processor::JobProcessor;
 use crate::notification::NotificationService;
 use std::sync::Arc;
 use tracing_subscriber::{fmt, EnvFilter};
+use crate::health_monitor::HealthMonitor;
 
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
@@ -81,6 +84,11 @@ async fn main() -> std::io::Result<()> {
     let notification_service = web::Data::new(NotificationService::new());
 
     let job_processor = web::Data::new(JobProcessor::new(pool.clone(), Arc::new(app_config.clone())));
+
+    // Start storage node health monitoring
+    let health_monitor = HealthMonitor::new(pool.clone());
+    health_monitor.start();
+    tracing::info!("Storage node health monitor started");
 
     HttpServer::new(move || {
         let app_pool = pool.clone();

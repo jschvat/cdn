@@ -21,7 +21,7 @@ CREATE TABLE file_access_logs (
     user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
     access_type TEXT NOT NULL, -- 'download', 'view', 'thumbnail'
     bytes_served BIGINT NOT NULL DEFAULT 0,
-    ip_address INET,
+    ip_address TEXT,
     user_agent TEXT,
     referer TEXT,
     accessed_at TIMESTAMPTZ NOT NULL DEFAULT NOW()

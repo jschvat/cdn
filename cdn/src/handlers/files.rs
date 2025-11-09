@@ -21,10 +21,10 @@ use uuid::Uuid;
 use crate::auth::UserAuth;
 use crate::job_processor::{Job, JobProcessor};
 use crate::models::{
-    File, FileLocation, ImageVariantRecord, NewFile, NewFileLocation,
+    File, FileLocation, ImageVariantRecord, NewFile, NewFileLocation, StorageNode,
 };
 use crate::notification::{self, NotificationService};
-use crate::schema::{files, image_variants};
+use crate::schema::{files, image_variants, storage_nodes};
 use crate::types::*;
 use crate::types::config::*;
 use crate::types::internal::FileChanges;
@@ -96,6 +96,48 @@ async fn invalidate_edge_caches(config: &AppConfig, file_path: &str) {
     }
 }
 
+// Select the best storage node based on available disk space
+async fn select_storage_node(
+    pool: &Pool<ConnectionManager<PgConnection>>,
+    config: &AppConfig,
+) -> Option<String> {
+    // Try to get healthy storage nodes from database
+    let pool_clone = pool.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let mut conn = pool_clone.get().ok()?;
+
+        storage_nodes::table
+            .filter(storage_nodes::is_healthy.eq(true))
+            .order_by(storage_nodes::disk_available_bytes.desc())
+            .first::<StorageNode>(&mut conn)
+            .optional()
+            .ok()
+            .flatten()
+    })
+    .await
+    .ok()
+    .flatten();
+
+    if let Some(node) = result {
+        tracing::info!("Selected storage node {} with {} bytes available",
+            node.url, node.disk_available_bytes.unwrap_or(0));
+        return Some(node.url);
+    }
+
+    // Fallback to random selection from config if no healthy nodes in database
+    if !config.storage_nodes.is_empty() {
+        let random_node = config.storage_nodes
+            .get(rand::random::<usize>() % config.storage_nodes.len())
+            .cloned();
+        if let Some(ref node) = random_node {
+            tracing::warn!("No healthy storage nodes in database, using random fallback: {}", node);
+        }
+        return random_node;
+    }
+
+    None
+}
+
 #[instrument(skip(query, payload, pool, config, notification_service, job_processor))]
 pub async fn upload_file(
     req: HttpRequest,
@@ -158,7 +200,13 @@ pub async fn upload_file(
             continue;
         }
 
-        let storage_node = config.storage_nodes.get(rand::random::<usize>() % config.storage_nodes.len()).unwrap();
+        let storage_node = match select_storage_node(&pool, &config).await {
+            Some(node) => node,
+            None => {
+                errors.push("No storage nodes available".to_string());
+                continue;
+            }
+        };
         let upload_url = format!("{}/chunks/{}", storage_node, checksum);
 
         let client = reqwest::Client::new();

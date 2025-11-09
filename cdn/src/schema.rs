@@ -7,7 +7,7 @@ diesel::table! {
         user_id -> Nullable<Int4>,
         access_type -> Text,
         bytes_served -> Int8,
-        ip_address -> Nullable<Inet>,
+        ip_address -> Nullable<Text>,
         user_agent -> Nullable<Text>,
         referer -> Nullable<Text>,
         accessed_at -> Timestamptz,
