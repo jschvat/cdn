@@ -1,6 +1,20 @@
 // @generated automatically by Diesel CLI.
 
 diesel::table! {
+    file_access_logs (id) {
+        id -> Int8,
+        file_id -> Int4,
+        user_id -> Nullable<Int4>,
+        access_type -> Text,
+        bytes_served -> Int8,
+        ip_address -> Nullable<Inet>,
+        user_agent -> Nullable<Text>,
+        referer -> Nullable<Text>,
+        accessed_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
     file_locations (id) {
         id -> Int4,
         file_checksum -> Varchar,
@@ -21,6 +35,9 @@ diesel::table! {
         compressed_filepath -> Nullable<Varchar>,
         owner_user_id -> Nullable<Int4>,
         visibility -> Int2,
+        view_count -> Int8,
+        download_count -> Int8,
+        total_bytes_served -> Int8,
     }
 }
 
@@ -62,6 +79,34 @@ diesel::table! {
 }
 
 diesel::table! {
+    storage_nodes (id) {
+        id -> Int4,
+        url -> Text,
+        name -> Nullable<Text>,
+        is_healthy -> Bool,
+        last_health_check -> Nullable<Timestamptz>,
+        disk_total_bytes -> Nullable<Int8>,
+        disk_available_bytes -> Nullable<Int8>,
+        disk_usage_percent -> Nullable<Float4>,
+        created_at -> Timestamptz,
+        updated_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    user_quotas (user_id) {
+        user_id -> Int4,
+        storage_limit_bytes -> Int8,
+        storage_used_bytes -> Int8,
+        bandwidth_limit_bytes -> Int8,
+        bandwidth_used_bytes -> Int8,
+        bandwidth_reset_at -> Timestamptz,
+        created_at -> Timestamptz,
+        updated_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
     users (id) {
         id -> Int4,
         email -> Varchar,
@@ -70,17 +115,23 @@ diesel::table! {
     }
 }
 
+diesel::joinable!(file_access_logs -> files (file_id));
+diesel::joinable!(file_access_logs -> users (user_id));
 diesel::joinable!(files -> users (owner_user_id));
 diesel::joinable!(image_variants -> files (file_id));
 diesel::joinable!(refresh_tokens -> users (user_id));
 diesel::joinable!(short_links -> files (file_id));
 diesel::joinable!(short_links -> image_variants (variant_id));
+diesel::joinable!(user_quotas -> users (user_id));
 
 diesel::allow_tables_to_appear_in_same_query!(
+    file_access_logs,
     file_locations,
     files,
     image_variants,
     refresh_tokens,
     short_links,
+    storage_nodes,
+    user_quotas,
     users,
 );

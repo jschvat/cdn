@@ -11,7 +11,7 @@ pub struct ResizePreset {
     pub(crate) quality: u8,
 }
 
-pub(crate) fn thumbnail_preset() -> ResizePreset {
+pub fn thumbnail_preset() -> ResizePreset {
     ResizePreset {
         label: "thumb-128".to_string(),
         max_width: 128,

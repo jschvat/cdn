@@ -1,9 +1,13 @@
-use crate::types::AppConfig;
-use crate::models::{File};
+use crate::types::{AppConfig, thumbnail_preset};
+use crate::models::{File, NewImageVariantRecord};
+use crate::schema::image_variants;
 use diesel::prelude::*;
 use diesel::r2d2::{ConnectionManager, Pool};
+use image::{ImageFormat, DynamicImage, ImageReader, imageops::FilterType};
 use std::sync::Arc;
+use std::path::{Path, PathBuf};
 use tokio::sync::mpsc::{Receiver, Sender};
+use tokio::task;
 use tracing::{error, info};
 
 #[derive(Debug)]
@@ -64,13 +68,258 @@ impl Worker {
     }
 
     async fn process_image(&self, file: File) -> Result<(), String> {
-        // This logic is extracted and adapted from the original upload_file handler
-        // In a real system, you would add more robust error handling and retry logic here.
+        info!("Processing image: {} (ID: {})", file.filename, file.id);
 
-        // For now, we will just log that we are processing the image
-        info!("Simulating image processing for file: {}", file.filename);
-        // In a real implementation, you would re-implement the image variant generation logic here,
-        // using the `file` record to get the path and other details.
-        Ok(())
+        let file_path = PathBuf::from(&file.filepath);
+        if !file_path.exists() {
+            return Err(format!("File not found: {}", file.filepath));
+        }
+
+        // Detect if file is an image by file extension
+        let is_image = file.filename
+            .to_lowercase()
+            .ends_with(".jpg") || file.filename.to_lowercase().ends_with(".jpeg") ||
+            file.filename.to_lowercase().ends_with(".png") ||
+            file.filename.to_lowercase().ends_with(".gif") ||
+            file.filename.to_lowercase().ends_with(".webp") ||
+            file.filename.to_lowercase().ends_with(".bmp") ||
+            file.filename.to_lowercase().ends_with(".tiff");
+
+        if !is_image {
+            info!("File {} is not an image (by extension), skipping processing", file.filename);
+            return Ok(());
+        }
+
+        let config = self.config.clone();
+        let pool = self.pool.clone();
+        let file_id = file.id;
+        let checksum = file.checksum.clone();
+        let file_path_clone = file_path.clone();
+
+        // Process image in blocking task
+        let result = task::spawn_blocking(move || {
+            Self::process_image_sync(&config, &file_path_clone, &checksum)
+        }).await;
+
+        match result {
+            Ok(Ok(variants_info)) => {
+                // Update database with generated variants
+                if let Err(e) = self.save_variants_to_db(file_id, variants_info).await {
+                    error!("Failed to save variants to database: {}", e);
+                    return Err(e);
+                }
+                info!("Successfully processed image: {}", file.filename);
+                Ok(())
+            }
+            Ok(Err(e)) => {
+                error!("Image processing failed: {}", e);
+                Err(e)
+            }
+            Err(e) => {
+                error!("Image processing task panicked: {}", e);
+                Err(format!("Task panicked: {}", e))
+            }
+        }
     }
+
+    fn process_image_sync(config: &AppConfig, source_path: &Path, checksum: &str) -> Result<Vec<VariantInfo>, String> {
+        // Load the image
+        let img = ImageReader::open(source_path)
+            .map_err(|e| format!("Failed to open image: {}", e))?
+            .decode()
+            .map_err(|e| format!("Failed to decode image: {}", e))?;
+
+        let original_width = img.width();
+        let original_height = img.height();
+        let mut variants = Vec::new();
+
+        info!("Original image size: {}x{}", original_width, original_height);
+
+        // Generate thumbnail (128x128)
+        let thumb_preset = thumbnail_preset();
+        if let Some(variant) = Self::generate_thumbnail(config, &img, checksum, &thumb_preset)? {
+            variants.push(variant);
+        }
+
+        // Generate web-optimized variants
+        for preset in config.image_web_presets() {
+            // Only generate if original is larger than the preset
+            if original_width > preset.max_width || original_height > preset.max_height {
+                if let Some(variant) = Self::generate_resized_variant(config, &img, checksum, preset)? {
+                    variants.push(variant);
+                }
+            }
+        }
+
+        // Generate WebP versions if enabled
+        if config.enable_webp_lossy() {
+            if let Some(variant) = Self::generate_webp(config, &img, checksum)? {
+                variants.push(variant);
+            }
+        }
+
+        Ok(variants)
+    }
+
+    fn generate_thumbnail(
+        config: &AppConfig,
+        img: &DynamicImage,
+        checksum: &str,
+        preset: &crate::types::ResizePreset,
+    ) -> Result<Option<VariantInfo>, String> {
+        let (thumb_dir, _, _, _) = config.image_derivative_dirs(checksum);
+        std::fs::create_dir_all(&thumb_dir)
+            .map_err(|e| format!("Failed to create thumbnail directory: {}", e))?;
+
+        let thumb_filename = format!("{}.jpg", checksum);
+        let thumb_path = thumb_dir.join(&thumb_filename);
+
+        // Generate thumbnail with crop to square
+        let thumbnail = img.resize_to_fill(
+            preset.max_width,
+            preset.max_height,
+            FilterType::Lanczos3
+        );
+
+        thumbnail.save_with_format(&thumb_path, ImageFormat::Jpeg)
+            .map_err(|e| format!("Failed to save thumbnail: {}", e))?;
+
+        let relative_path = format!(
+            "images/thumbnails/{}/{}/{}",
+            &checksum[0..2],
+            &checksum[2..4],
+            thumb_filename
+        );
+
+        info!("Generated thumbnail: {}", relative_path);
+
+        Ok(Some(VariantInfo {
+            kind: "thumbnail".to_string(),
+            label: preset.label.clone(),
+            filepath: relative_path,
+            width: thumbnail.width(),
+            height: thumbnail.height(),
+            mime: "image/jpeg".to_string(),
+        }))
+    }
+
+    fn generate_resized_variant(
+        config: &AppConfig,
+        img: &DynamicImage,
+        checksum: &str,
+        preset: &crate::types::ResizePreset,
+    ) -> Result<Option<VariantInfo>, String> {
+        let (_, web_dir, _, _) = config.image_derivative_dirs(checksum);
+        std::fs::create_dir_all(&web_dir)
+            .map_err(|e| format!("Failed to create web directory: {}", e))?;
+
+        let filename = format!("{}_{}.jpg", checksum, preset.label);
+        let output_path = web_dir.join(&filename);
+
+        // Resize maintaining aspect ratio
+        let resized = img.resize(
+            preset.max_width,
+            preset.max_height,
+            FilterType::Lanczos3
+        );
+
+        resized.save_with_format(&output_path, ImageFormat::Jpeg)
+            .map_err(|e| format!("Failed to save resized variant: {}", e))?;
+
+        let relative_path = format!(
+            "images/web_optimized/{}/{}/{}",
+            &checksum[0..2],
+            &checksum[2..4],
+            filename
+        );
+
+        info!("Generated web variant {}: {}", preset.label, relative_path);
+
+        Ok(Some(VariantInfo {
+            kind: "web_optimized".to_string(),
+            label: preset.label.clone(),
+            filepath: relative_path,
+            width: resized.width(),
+            height: resized.height(),
+            mime: "image/jpeg".to_string(),
+        }))
+    }
+
+    fn generate_webp(
+        config: &AppConfig,
+        img: &DynamicImage,
+        checksum: &str,
+    ) -> Result<Option<VariantInfo>, String> {
+        let (_, _, webp_dir, _) = config.image_derivative_dirs(checksum);
+        std::fs::create_dir_all(&webp_dir)
+            .map_err(|e| format!("Failed to create WebP directory: {}", e))?;
+
+        let filename = format!("{}.webp", checksum);
+        let output_path = webp_dir.join(&filename);
+
+        // Save as WebP
+        img.save_with_format(&output_path, ImageFormat::WebP)
+            .map_err(|e| format!("Failed to save WebP: {}", e))?;
+
+        let relative_path = format!(
+            "images/webp/{}/{}/{}",
+            &checksum[0..2],
+            &checksum[2..4],
+            filename
+        );
+
+        info!("Generated WebP variant: {}", relative_path);
+
+        Ok(Some(VariantInfo {
+            kind: "webp".to_string(),
+            label: "webp-original".to_string(),
+            filepath: relative_path,
+            width: img.width(),
+            height: img.height(),
+            mime: "image/webp".to_string(),
+        }))
+    }
+
+    async fn save_variants_to_db(&self, file_id: i32, variants: Vec<VariantInfo>) -> Result<(), String> {
+        if variants.is_empty() {
+            return Ok(());
+        }
+
+        let pool = self.pool.clone();
+        task::spawn_blocking(move || {
+            let mut conn = pool.get()
+                .map_err(|e| format!("Failed to get DB connection: {}", e))?;
+
+            for variant in variants {
+                let new_variant = NewImageVariantRecord {
+                    file_id,
+                    kind: variant.kind,
+                    label: variant.label,
+                    filepath: variant.filepath,
+                    width: variant.width as i32,
+                    height: variant.height as i32,
+                    mime: variant.mime,
+                };
+
+                diesel::insert_into(image_variants::table)
+                    .values(&new_variant)
+                    .execute(&mut conn)
+                    .map_err(|e| format!("Failed to insert variant: {}", e))?;
+            }
+
+            Ok::<(), String>(())
+        })
+        .await
+        .map_err(|e| format!("Task panicked: {}", e))?
+    }
+}
+
+#[derive(Debug)]
+struct VariantInfo {
+    kind: String,
+    label: String,
+    filepath: String,
+    width: u32,
+    height: u32,
+    mime: String,
 }
