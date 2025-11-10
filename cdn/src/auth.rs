@@ -136,6 +136,7 @@ pub fn extract_user_agent(req: &HttpRequest) -> Option<String> {
 }
 
 // Request extractor to access current user id
+#[derive(Debug)]
 pub struct UserAuth(pub i32);
 
 impl FromRequest for UserAuth {

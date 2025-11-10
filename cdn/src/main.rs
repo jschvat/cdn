@@ -164,6 +164,7 @@ async fn main() -> std::io::Result<()> {
             .service(web::resource("/stats").route(web::get().to(handlers::get_user_stats)))
             .service(web::resource("/admin/cache-stats").route(web::get().to(handlers::cache_stats)))
             .service(web::resource("/admin/cleanup").route(web::post().to(handlers::cleanup)))
+            .service(web::resource("/admin/reprocess-image/{file_id}").route(web::post().to(handlers::reprocess_image)))
             .service(
                 web::scope("/media")
                     .wrap(DefaultHeaders::new().add((CACHE_CONTROL, cache_header_value.clone())))

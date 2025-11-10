@@ -944,8 +944,16 @@ export function App() {
                   <p className="grey-text text-darken-1" style={{ fontSize: "12px", marginBottom: "8px" }}>
                     {new Date(file.uploaded_at).toLocaleDateString()}
                   </p>
-                  <div className={getVisibilityBadgeClass(file.visibility)}>
-                    {getVisibilityLabel(file.visibility)}
+                  <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
+                    <div className={getVisibilityBadgeClass(file.visibility)}>
+                      {getVisibilityLabel(file.visibility)}
+                    </div>
+                    {isImage(file.filename) && (
+                      <div className="chip teal lighten-4 teal-text text-darken-2" style={{ fontSize: "11px", height: "24px", lineHeight: "24px" }}>
+                        <i className="material-icons tiny" style={{ fontSize: "14px", marginRight: "4px" }}>auto_awesome</i>
+                        Optimized
+                      </div>
+                    )}
                   </div>
                 </div>
                 <div className="card-action">
@@ -1163,9 +1171,20 @@ export function App() {
           <div className="card">
             <div className="card-content">
               <span className="card-title">Upload Files</span>
-              <p className="grey-text" style={{ marginBottom: "20px" }}>
-                Drag and drop your files or click to browse. Images will be automatically optimized.
-              </p>
+              <div className="card-panel blue lighten-5 blue-text text-darken-2" style={{ marginBottom: "20px", padding: "12px 16px" }}>
+                <i className="material-icons left" style={{ fontSize: "20px", marginRight: "8px" }}>info</i>
+                <div style={{ fontSize: "14px" }}>
+                  <strong>Automatic Image Optimization Enabled</strong>
+                  <div style={{ marginTop: "4px", fontSize: "13px" }}>
+                    Images will be automatically processed to generate:
+                    <ul style={{ marginLeft: "20px", marginTop: "4px", marginBottom: "0" }}>
+                      <li>Thumbnails (128x128 for previews)</li>
+                      <li>Web-optimized sizes (1920px, 1280px, 800px)</li>
+                      <li>WebP format for better compression</li>
+                    </ul>
+                  </div>
+                </div>
+              </div>
 
               <div
                 className={`upload-zone ${dragOver ? "dragover" : ""}`}
@@ -1242,15 +1261,23 @@ export function App() {
               {uploadResult && (
                 <div style={{ marginTop: "20px" }}>
                   {uploadResult.inserted.length > 0 && (
-                    <div className="card-panel green lighten-4 green-text text-darken-4">
-                      <i className="material-icons left">check_circle</i>
-                      Successfully uploaded {uploadResult.inserted.length} file(s)!
-                    </div>
+                    <>
+                      <div className="card-panel green lighten-4 green-text text-darken-4">
+                        <i className="material-icons left">check_circle</i>
+                        <div>
+                          <strong>Successfully uploaded {uploadResult.inserted.length} file(s)!</strong>
+                          <div style={{ marginTop: "8px", fontSize: "13px" }}>
+                            <i className="material-icons left tiny">schedule</i>
+                            Image variants are being generated in the background and will appear in the Library shortly.
+                          </div>
+                        </div>
+                      </div>
+                    </>
                   )}
                   {uploadResult.deduplicated.length > 0 && (
                     <div className="card-panel blue lighten-4 blue-text text-darken-4">
                       <i className="material-icons left">info</i>
-                      {uploadResult.deduplicated.length} duplicate file(s) detected
+                      {uploadResult.deduplicated.length} duplicate file(s) detected (already exists)
                     </div>
                   )}
                   {uploadResult.errors.length > 0 && (

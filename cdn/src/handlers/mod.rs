@@ -5,7 +5,7 @@ pub mod stats;
 
 // Re-export handler functions
 pub use auth::{register, login, refresh_token, logout, me};
-pub use files::{upload_file, list_files, internal_get_file, download_file, update_file, delete_file, list_variants, resolve_best_variant};
+pub use files::{upload_file, list_files, internal_get_file, download_file, update_file, delete_file, list_variants, resolve_best_variant, reprocess_image};
 pub use short_links::{create_short_link, resolve_short_link, list_short_links};
 pub use stats::{cleanup, get_user_stats, cache_stats};
 

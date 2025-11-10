@@ -40,8 +40,11 @@ impl JobProcessor {
     }
 
     pub async fn submit(&self, job: Job) {
+        info!("Submitting job to processor: {:?}", job);
         if let Err(e) = self.sender.send(job).await {
             error!("Failed to submit job: {}", e);
+        } else {
+            info!("Job successfully submitted to queue");
         }
     }
 }
@@ -282,23 +285,26 @@ impl Worker {
 
     async fn save_variants_to_db(&self, file_id: i32, variants: Vec<VariantInfo>) -> Result<(), String> {
         if variants.is_empty() {
+            info!("No variants to save for file_id {}", file_id);
             return Ok(());
         }
 
+        info!("Saving {} variants to database for file_id {}", variants.len(), file_id);
         let pool = self.pool.clone();
         task::spawn_blocking(move || {
             let mut conn = pool.get()
                 .map_err(|e| format!("Failed to get DB connection: {}", e))?;
 
             for variant in variants {
+                info!("Inserting variant: {} - {} ({}x{})", variant.kind, variant.label, variant.width, variant.height);
                 let new_variant = NewImageVariantRecord {
                     file_id,
-                    kind: variant.kind,
-                    label: variant.label,
-                    filepath: variant.filepath,
+                    kind: variant.kind.clone(),
+                    label: variant.label.clone(),
+                    filepath: variant.filepath.clone(),
                     width: variant.width as i32,
                     height: variant.height as i32,
-                    mime: variant.mime,
+                    mime: variant.mime.clone(),
                 };
 
                 diesel::insert_into(image_variants::table)
@@ -310,7 +316,10 @@ impl Worker {
             Ok::<(), String>(())
         })
         .await
-        .map_err(|e| format!("Task panicked: {}", e))?
+        .map_err(|e| format!("Task panicked: {}", e))?;
+
+        info!("Successfully saved all variants to database");
+        Ok(())
     }
 }
 
