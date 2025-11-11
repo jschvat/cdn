@@ -263,35 +263,55 @@ pub async fn resolve_best_variant(
     if !can_read_file(&file, user_id) { return HttpResponse::Forbidden().finish(); }
 
     let mut candidates = variants;
-    // size filtering
+
+    // Size filtering - match by kind or label
     candidates.retain(|v| match prefer_size {
         "thumbnail" => v.kind == "thumbnail",
-        "web" => v.kind == "web",
-        "full" => v.kind == "full",
-        _ => true,
+        "small" => v.label.contains("small") || v.label.contains("thumbnail"),
+        "medium" => v.label.contains("medium") || v.kind == "web_optimized",
+        "large" => v.label.contains("large"),
+        "original" | "full" => v.label.contains("original"),
+        _ => true, // no size filter
     });
 
-    // format preference or Accept negotiation
-    let pick = |mime: &str| candidates.iter().find(|v| v.mime == mime);
-    let chosen = if matches!(prefer_format, "avif" | "webp" | "jpeg" | "png") {
+    // Format preference with improved negotiation
+    // Helper to find best variant by format and optionally size
+    let pick_best = |mime: &str| -> Option<&ImageVariantRecord> {
+        // First, try to find exact size match
+        let size_match = candidates.iter().find(|v| v.mime == mime && v.label.contains(prefer_size));
+        if size_match.is_some() {
+            return size_match;
+        }
+        // Fall back to any variant of this format
+        candidates.iter().find(|v| v.mime == mime)
+    };
+
+    let chosen = if !prefer_format.is_empty() {
+        // Explicit format requested
         match prefer_format {
-            "avif" => pick("image/avif"),
-            "webp" => pick("image/webp"),
-            "jpeg" => pick("image/jpeg"),
-            "png" => pick("image/png"),
+            "avif" => pick_best("image/avif"),
+            "webp" => pick_best("image/webp"),
+            "jpeg" | "jpg" => pick_best("image/jpeg"),
+            "png" => pick_best("image/png"),
             _ => None,
         }
     } else {
+        // Content negotiation based on Accept header (prefer modern formats)
         if accept.contains("image/avif") {
-            pick("image/avif")
+            pick_best("image/avif")
         } else if accept.contains("image/webp") {
-            pick("image/webp")
+            pick_best("image/webp")
         } else if accept.contains("image/jpeg") {
-            pick("image/jpeg")
+            pick_best("image/jpeg")
         } else if accept.contains("image/png") {
-            pick("image/png")
+            pick_best("image/png")
         } else {
-            candidates.first()
+            // Fallback: prefer modern formats even if not in Accept header
+            pick_best("image/avif")
+                .or_else(|| pick_best("image/webp"))
+                .or_else(|| pick_best("image/jpeg"))
+                .or_else(|| pick_best("image/png"))
+                .or_else(|| candidates.first())
         }
     };
 

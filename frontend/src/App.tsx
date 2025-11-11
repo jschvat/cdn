@@ -609,6 +609,39 @@ export function App() {
     [authorizedFetch, loadMyFiles, fetchUserStats, expandedFileId, showToast],
   );
 
+  const handleReprocessImage = useCallback(
+    async (fileId: number, filename: string) => {
+      if (!window.confirm(`Regenerate image variants for "${filename}"?\n\nThis will create thumbnails and optimized versions.`)) {
+        return;
+      }
+
+      try {
+        const response = await authorizedFetch(`/admin/reprocess-image/${fileId}`, {
+          method: "POST",
+        });
+        if (!response.ok) {
+          const text = await response.text();
+          throw new Error(text || "Failed to reprocess image");
+        }
+        const result = await response.json();
+        showToast(result.message || "Image reprocessing job submitted. Variants will appear shortly.", true);
+
+        // Clear variants cache for this file so it refreshes
+        setVariantsCache((prev) => {
+          const { [fileId]: _omit, ...rest } = prev;
+          return rest;
+        });
+      } catch (error) {
+        if (error instanceof Error) {
+          showToast(error.message, false);
+        } else {
+          showToast("Failed to reprocess image.", false);
+        }
+      }
+    },
+    [authorizedFetch, showToast],
+  );
+
   const handleCreateShortLink = useCallback(
     async (fileId: number) => {
       try {
@@ -1021,6 +1054,16 @@ export function App() {
                     <i className="material-icons left tiny">photo_library</i>
                     Variants
                   </button>
+                  {isImage(file.filename) && (
+                    <button
+                      className="btn-flat orange-text waves-effect"
+                      onClick={() => handleReprocessImage(file.id, file.filename)}
+                      title="Regenerate thumbnails and optimized variants"
+                    >
+                      <i className="material-icons left tiny">refresh</i>
+                      Reprocess
+                    </button>
+                  )}
                   <button
                     className="btn-flat red-text waves-effect"
                     onClick={() => handleDeleteFile(file.id)}

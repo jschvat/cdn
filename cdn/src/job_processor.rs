@@ -154,10 +154,34 @@ impl Worker {
             }
         }
 
-        // Generate WebP versions if enabled
+        // Generate modern format variants (WebP and AVIF)
         if config.enable_webp_lossy() {
-            if let Some(variant) = Self::generate_webp(config, &img, checksum)? {
+            // Generate WebP variants for all presets
+            if let Some(variant) = Self::generate_modern_format(config, &img, checksum, "webp", original_width, original_height)? {
                 variants.push(variant);
+            }
+
+            for preset in config.image_web_presets() {
+                if original_width > preset.max_width || original_height > preset.max_height {
+                    if let Some(variant) = Self::generate_modern_format_resized(config, &img, checksum, "webp", preset)? {
+                        variants.push(variant);
+                    }
+                }
+            }
+        }
+
+        // Generate AVIF variants (even more efficient than WebP)
+        if config.enable_avif() {
+            if let Some(variant) = Self::generate_modern_format(config, &img, checksum, "avif", original_width, original_height)? {
+                variants.push(variant);
+            }
+
+            for preset in config.image_web_presets() {
+                if original_width > preset.max_width || original_height > preset.max_height {
+                    if let Some(variant) = Self::generate_modern_format_resized(config, &img, checksum, "avif", preset)? {
+                        variants.push(variant);
+                    }
+                }
             }
         }
 
@@ -248,38 +272,108 @@ impl Worker {
         }))
     }
 
-    fn generate_webp(
+    fn generate_modern_format(
         config: &AppConfig,
         img: &DynamicImage,
         checksum: &str,
+        format: &str, // "webp" or "avif"
+        width: u32,
+        height: u32,
     ) -> Result<Option<VariantInfo>, String> {
-        let (_, _, webp_dir, _) = config.image_derivative_dirs(checksum);
-        std::fs::create_dir_all(&webp_dir)
-            .map_err(|e| format!("Failed to create WebP directory: {}", e))?;
+        let (format_dir, file_ext, image_format, mime_type) = match format {
+            "webp" => {
+                let (_, _, webp_dir, _) = config.image_derivative_dirs(checksum);
+                (webp_dir, "webp", ImageFormat::WebP, "image/webp")
+            }
+            "avif" => {
+                let (_, _, _, avif_dir) = config.image_derivative_dirs(checksum);
+                (avif_dir, "avif", ImageFormat::Avif, "image/avif")
+            }
+            _ => return Err(format!("Unsupported format: {}", format)),
+        };
 
-        let filename = format!("{}.webp", checksum);
-        let output_path = webp_dir.join(&filename);
+        std::fs::create_dir_all(&format_dir)
+            .map_err(|e| format!("Failed to create {} directory: {}", format, e))?;
 
-        // Save as WebP
-        img.save_with_format(&output_path, ImageFormat::WebP)
-            .map_err(|e| format!("Failed to save WebP: {}", e))?;
+        let filename = format!("{}.{}", checksum, file_ext);
+        let output_path = format_dir.join(&filename);
+
+        // Save in the specified format
+        img.save_with_format(&output_path, image_format)
+            .map_err(|e| format!("Failed to save {}: {}", format, e))?;
 
         let relative_path = format!(
-            "images/webp/{}/{}/{}",
+            "images/{}/{}/{}/{}",
+            format,
             &checksum[0..2],
             &checksum[2..4],
             filename
         );
 
-        info!("Generated WebP variant: {}", relative_path);
+        info!("Generated {} variant: {}", format, relative_path);
 
         Ok(Some(VariantInfo {
-            kind: "webp".to_string(),
-            label: "webp-original".to_string(),
+            kind: format.to_string(),
+            label: format!("{}-original", format),
             filepath: relative_path,
-            width: img.width(),
-            height: img.height(),
-            mime: "image/webp".to_string(),
+            width,
+            height,
+            mime: mime_type.to_string(),
+        }))
+    }
+
+    fn generate_modern_format_resized(
+        config: &AppConfig,
+        img: &DynamicImage,
+        checksum: &str,
+        format: &str, // "webp" or "avif"
+        preset: &crate::types::ResizePreset,
+    ) -> Result<Option<VariantInfo>, String> {
+        let (format_dir, file_ext, image_format, mime_type) = match format {
+            "webp" => {
+                let (_, _, webp_dir, _) = config.image_derivative_dirs(checksum);
+                (webp_dir, "webp", ImageFormat::WebP, "image/webp")
+            }
+            "avif" => {
+                let (_, _, _, avif_dir) = config.image_derivative_dirs(checksum);
+                (avif_dir, "avif", ImageFormat::Avif, "image/avif")
+            }
+            _ => return Err(format!("Unsupported format: {}", format)),
+        };
+
+        std::fs::create_dir_all(&format_dir)
+            .map_err(|e| format!("Failed to create {} directory: {}", format, e))?;
+
+        let filename = format!("{}_{}.{}", checksum, preset.label, file_ext);
+        let output_path = format_dir.join(&filename);
+
+        // Resize maintaining aspect ratio
+        let resized = img.resize(
+            preset.max_width,
+            preset.max_height,
+            FilterType::Lanczos3
+        );
+
+        resized.save_with_format(&output_path, image_format)
+            .map_err(|e| format!("Failed to save resized {}: {}", format, e))?;
+
+        let relative_path = format!(
+            "images/{}/{}/{}/{}",
+            format,
+            &checksum[0..2],
+            &checksum[2..4],
+            filename
+        );
+
+        info!("Generated {} variant {}: {}", format, preset.label, relative_path);
+
+        Ok(Some(VariantInfo {
+            kind: format.to_string(),
+            label: format!("{}-{}", format, preset.label),
+            filepath: relative_path,
+            width: resized.width(),
+            height: resized.height(),
+            mime: mime_type.to_string(),
         }))
     }
 
