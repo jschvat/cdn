@@ -1,69 +1,225 @@
+mod coalescer;
+mod compression;
+mod config;
+mod health;
+mod metrics;
+mod prefetch;
+mod stale_cache;
 
-use actix_files::NamedFile;
-use actix_web::{
-    web, App, HttpRequest, HttpResponse, HttpServer, Responder,
-    error::ErrorInternalServerError,
-};
-use dotenv::dotenv;
-use futures_util::stream::StreamExt;
-use std::env;
-use std::path::{Path, PathBuf};
+use actix_web::http::header::{CONTENT_ENCODING, CONTENT_TYPE};
+use actix_web::{web, App, HttpRequest, HttpResponse, HttpServer, Responder};
 use std::sync::Arc;
 use tokio::fs::{self, File as TokioFile};
 use tokio::io::AsyncWriteExt;
-use tracing::{error, info, warn};
+use tracing::{error, info};
 use tracing_subscriber::{fmt, EnvFilter};
 
-#[derive(Clone)]
-struct AppConfig {
-    origin_url: String,
-    cache_dir: PathBuf,
-    admin_token: String,
-    cache_max_size_bytes: u64,
-    cache_cleanup_interval: std::time::Duration,
-}
-
-impl AppConfig {
-    fn from_env() -> Self {
-        dotenv().ok();
-        let origin_url = env::var("ORIGIN_URL").expect("ORIGIN_URL must be set");
-        let cache_dir = env::var("CACHE_DIR").unwrap_or_else(|_| "./edge-cache".to_string());
-        let admin_token = env::var("ADMIN_TOKEN").expect("ADMIN_TOKEN must be set");
-        let cache_max_size_mb = env::var("CACHE_MAX_SIZE_MB").unwrap_or_else(|_| "1024".to_string()).parse::<u64>().unwrap_or(1024);
-        let cache_cleanup_interval_s = env::var("CACHE_CLEANUP_INTERVAL_S").unwrap_or_else(|_| "60".to_string()).parse::<u64>().unwrap_or(60);
-
-        Self {
-            origin_url,
-            cache_dir: PathBuf::from(cache_dir),
-            admin_token,
-            cache_max_size_bytes: cache_max_size_mb * 1024 * 1024,
-            cache_cleanup_interval: std::time::Duration::from_secs(cache_cleanup_interval_s),
-        }
-    }
-}
+use coalescer::RequestCoalescer;
+use compression::{compress_if_beneficial, select_compression};
+use config::AppConfig;
+use health::HealthMonitor;
+use metrics::EdgeMetrics;
+use prefetch::PrefetchWorker;
+use stale_cache::{CacheStatus, StaleCacheManager};
 
 async fn get_file(
     req: HttpRequest,
     config: web::Data<Arc<AppConfig>>,
+    metrics: web::Data<Arc<EdgeMetrics>>,
+    stale_cache: web::Data<Arc<StaleCacheManager>>,
+    coalescer: web::Data<Arc<RequestCoalescer>>,
 ) -> impl Responder {
     let path = req.match_info().query("tail");
-    let cache_path = config.cache_dir.join(path);
 
-    if cache_path.exists() {
-        info!("Cache HIT for: {}", path);
-        // Update the file's modification time to mark it as recently used
-        // Update file access time
-        let _ = tokio::fs::File::open(&cache_path).await;
-
-        return NamedFile::open(cache_path)
-            .map(|nf| nf.into_response(&req))
-            .unwrap_or_else(|_| HttpResponse::InternalServerError().finish());
+    // Sanitize path to prevent directory traversal
+    if path.contains("..") || path.starts_with('/') {
+        return HttpResponse::BadRequest().body("Invalid path");
     }
 
-    info!("Cache MISS for: {}", path);
+    let cache_path = config.cache_dir.join(path);
+
+    // Check cache status (fresh/stale/miss)
+    let cache_status = stale_cache.check_status(path, &cache_path);
+
+    match cache_status {
+        CacheStatus::Fresh => {
+            // Cache HIT - serve immediately
+            info!("Cache HIT (fresh) for: {}", path);
+            metrics.record_cache_hit();
+            serve_cached_file(&req, &cache_path, path, &stale_cache).await
+        }
+
+        CacheStatus::StaleButServable => {
+            // Stale-While-Revalidate: serve stale content immediately,
+            // revalidate in background
+            info!("Cache HIT (stale, revalidating) for: {}", path);
+            metrics.record_cache_hit();
+
+            // Trigger background revalidation
+            let config_clone = config.clone();
+            let path_string = path.to_string();
+            let cache_path_clone = cache_path.clone();
+
+            stale_cache.revalidate_in_background(path_string.clone(), || async move {
+                let origin_fetch_url = format!("{}/media/{}", config_clone.origin_url, path_string);
+                let client = config_clone.get_http_client();
+
+                match client.get(&origin_fetch_url).send().await {
+                    Ok(response) if response.status().is_success() => {
+                        let bytes = response.bytes().await.map_err(|e| e.to_string())?;
+                        fs::write(&cache_path_clone, &bytes).await.map_err(|e| e.to_string())?;
+                        info!("Background revalidation completed for: {}", path_string);
+                        Ok(())
+                    }
+                    Ok(response) => Err(format!("Origin returned: {}", response.status())),
+                    Err(e) => Err(format!("Origin fetch failed: {}", e)),
+                }
+            });
+
+            // Serve stale content immediately (zero latency!)
+            serve_cached_file(&req, &cache_path, path, &stale_cache).await
+        }
+
+        CacheStatus::TooStale | CacheStatus::Miss => {
+            // Cache MISS or too stale - fetch from origin with coalescing
+            info!("Cache MISS for: {}", path);
+            metrics.record_cache_miss();
+
+            fetch_with_coalescing(&config, &coalescer, &stale_cache, path, &req, &cache_path).await
+        }
+    }
+}
+
+/// Serve cached file with compression
+async fn serve_cached_file(
+    req: &HttpRequest,
+    cache_path: &std::path::Path,
+    path: &str,
+    stale_cache: &Arc<StaleCacheManager>,
+) -> HttpResponse {
+    // Read cached file
+    let data = match fs::read(cache_path).await {
+        Ok(d) => d,
+        Err(e) => {
+            error!("Failed to read cached file: {}", e);
+            return HttpResponse::InternalServerError().finish();
+        }
+    };
+
+    // Detect content type
+    let content_type = mime_guess::from_path(path)
+        .first_or_octet_stream()
+        .to_string();
+
+    // Select compression based on client headers and content
+    let compression = select_compression(req.headers(), Some(&content_type), data.len());
+
+    // Apply compression if beneficial
+    let (compressed_data, final_compression, was_compressed) =
+        compress_if_beneficial(&data, compression);
+
+    // Register with stale cache manager
+    stale_cache.register_cache(path.to_string(), cache_path.to_path_buf());
+
+    // Build response
+    let mut response = HttpResponse::Ok();
+    response.insert_header((CONTENT_TYPE, content_type.as_str()));
+
+    if was_compressed {
+        response.insert_header((CONTENT_ENCODING, final_compression.as_str()));
+    }
+
+    response.body(compressed_data)
+}
+
+/// Fetch from origin with request coalescing
+async fn fetch_with_coalescing(
+    config: &Arc<AppConfig>,
+    coalescer: &Arc<RequestCoalescer>,
+    stale_cache: &Arc<StaleCacheManager>,
+    path: &str,
+    req: &HttpRequest,
+    cache_path: &std::path::Path,
+) -> HttpResponse {
+    let config_clone = config.clone();
+    let path_string = path.to_string();
+    let cache_path_clone = cache_path.to_path_buf();
+    let path_string_clone = path_string.clone();
+
+    // Use coalescer to prevent thundering herd
+    let result = coalescer
+        .coalesce(&path_string, || async move {
+            let origin_fetch_url = format!("{}/media/{}", config_clone.origin_url, path_string_clone);
+            let client = config_clone.get_http_client();
+
+            match client.get(&origin_fetch_url).send().await {
+                Ok(response) if response.status().is_success() => {
+                    let bytes = response.bytes().await.map_err(|e| e.to_string())?;
+
+                    // Create parent directories
+                    if let Some(parent) = cache_path_clone.parent() {
+                        fs::create_dir_all(parent)
+                            .await
+                            .map_err(|e| format!("Failed to create cache dir: {}", e))?;
+                    }
+
+                    // Write to cache
+                    fs::write(&cache_path_clone, &bytes)
+                        .await
+                        .map_err(|e| format!("Failed to write cache: {}", e))?;
+
+                    Ok(bytes.to_vec())
+                }
+                Ok(response) => Err(format!("Origin returned: {}", response.status())),
+                Err(e) => Err(format!("Origin fetch failed: {}", e)),
+            }
+        })
+        .await;
+
+    match result {
+        Ok(data_arc) => {
+            let data = (*data_arc).clone();
+
+            // Register with stale cache manager
+            stale_cache.register_cache(path.to_string(), cache_path.to_path_buf());
+
+            // Detect content type
+            let content_type = mime_guess::from_path(path)
+                .first_or_octet_stream()
+                .to_string();
+
+            // Select compression
+            let compression = select_compression(req.headers(), Some(&content_type), data.len());
+
+            // Apply compression if beneficial
+            let (compressed_data, final_compression, was_compressed) =
+                compress_if_beneficial(&data, compression);
+
+            // Build response
+            let mut response = HttpResponse::Ok();
+            response.insert_header((CONTENT_TYPE, content_type.as_str()));
+
+            if was_compressed {
+                response.insert_header((CONTENT_ENCODING, final_compression.as_str()));
+            }
+
+            response.body(compressed_data)
+        }
+        Err(e) => {
+            error!("Failed to fetch from origin: {}", e);
+            HttpResponse::BadGateway().finish()
+        }
+    }
+}
+
+async fn fetch_and_cache_from_origin(
+    config: &AppConfig,
+    path: &str,
+    req: &HttpRequest,
+) -> HttpResponse {
     let origin_fetch_url = format!("{}/media/{}", config.origin_url, path);
 
-    let client = reqwest::Client::new();
+    let client = config.get_http_client();
     let mut origin_response = match client.get(&origin_fetch_url).send().await {
         Ok(res) => res,
         Err(e) => {
@@ -76,6 +232,9 @@ async fn get_file(
         return HttpResponse::build(origin_response.status()).finish();
     }
 
+    let cache_path = config.cache_dir.join(path);
+
+    // Create parent directories
     if let Some(parent) = cache_path.parent() {
         if let Err(e) = fs::create_dir_all(parent).await {
             error!("Failed to create cache directory: {}", e);
@@ -83,6 +242,7 @@ async fn get_file(
         }
     }
 
+    // Create cache file
     let mut file = match TokioFile::create(&cache_path).await {
         Ok(f) => f,
         Err(e) => {
@@ -91,6 +251,7 @@ async fn get_file(
         }
     };
 
+    // Stream response while writing to cache
     use actix_web::web::Bytes;
     use futures_util::StreamExt;
     use std::io::Error as IoError;
@@ -124,18 +285,19 @@ async fn get_file(
     });
 
     use futures_util::TryStreamExt;
-    let body_stream = tokio_stream::wrappers::ReceiverStream::new(rx).map_err(|e| {
-        actix_web::error::ErrorInternalServerError(e)
-    });
+    let body_stream = tokio_stream::wrappers::ReceiverStream::new(rx)
+        .map_err(actix_web::error::ErrorInternalServerError);
 
     HttpResponse::Ok().streaming(body_stream)
 }
 
+/// Handle cache invalidation requests from origin
 async fn invalidate_cache(
     req: HttpRequest,
     config: web::Data<Arc<AppConfig>>,
     path: web::Json<String>,
 ) -> impl Responder {
+    // Verify admin token
     let auth_header = req.headers().get("Authorization").and_then(|h| h.to_str().ok());
     if auth_header != Some(&format!("Bearer {}", config.admin_token)) {
         return HttpResponse::Unauthorized().finish();
@@ -154,7 +316,81 @@ async fn invalidate_cache(
     HttpResponse::Ok().finish()
 }
 
-fn get_dir_size(path: &Path) -> std::pin::Pin<Box<dyn std::future::Future<Output = u64> + Send + '_>> {
+/// Handle proactive file push from origin
+async fn push_file(
+    req: HttpRequest,
+    config: web::Data<Arc<AppConfig>>,
+    path: web::Path<String>,
+    body: web::Bytes,
+) -> impl Responder {
+    // Verify admin token
+    let auth_header = req.headers().get("Authorization").and_then(|h| h.to_str().ok());
+    if auth_header != Some(&format!("Bearer {}", config.admin_token)) {
+        return HttpResponse::Unauthorized().finish();
+    }
+
+    let file_path = path.into_inner();
+    let cache_path = config.cache_dir.join(&file_path);
+
+    info!("Receiving pushed file: {}", file_path);
+
+    // Create parent directories
+    if let Some(parent) = cache_path.parent() {
+        if let Err(e) = fs::create_dir_all(parent).await {
+            error!("Failed to create cache directory: {}", e);
+            return HttpResponse::InternalServerError().json(serde_json::json!({
+                "error": "Failed to create directory"
+            }));
+        }
+    }
+
+    // Write file to cache
+    if let Err(e) = fs::write(&cache_path, &body).await {
+        error!("Failed to write pushed file: {}", e);
+        return HttpResponse::InternalServerError().json(serde_json::json!({
+            "error": "Failed to write file"
+        }));
+    }
+
+    info!("Successfully cached pushed file: {}", file_path);
+    HttpResponse::Ok().json(serde_json::json!({
+        "status": "cached",
+        "path": file_path
+    }))
+}
+
+/// Health check endpoint
+async fn health_check(
+    config: web::Data<Arc<AppConfig>>,
+    metrics: web::Data<Arc<EdgeMetrics>>,
+) -> impl Responder {
+    let cache_size = get_dir_size(&config.cache_dir).await;
+    let stats = metrics.get_stats();
+
+    HttpResponse::Ok().json(serde_json::json!({
+        "status": "healthy",
+        "edge_id": config.edge_id,
+        "geo_location": config.geo_location,
+        "cache_size_bytes": cache_size,
+        "cache_max_bytes": config.cache_max_size_bytes,
+        "cache_usage_percent": (cache_size as f64 / config.cache_max_size_bytes as f64 * 100.0),
+        "cache_hits": stats.cache_hits,
+        "cache_misses": stats.cache_misses,
+        "cache_hit_rate": stats.cache_hit_rate(),
+        "uptime_seconds": stats.uptime_seconds(),
+    }))
+}
+
+/// Get metrics endpoint
+async fn get_metrics(metrics: web::Data<Arc<EdgeMetrics>>) -> impl Responder {
+    let stats = metrics.get_stats();
+    HttpResponse::Ok().json(stats)
+}
+
+/// Calculate directory size recursively
+fn get_dir_size(
+    path: &std::path::Path,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = u64> + Send + '_>> {
     Box::pin(async move {
         let mut total_size = 0;
         let mut dir = match fs::read_dir(path).await {
@@ -175,57 +411,77 @@ fn get_dir_size(path: &Path) -> std::pin::Pin<Box<dyn std::future::Future<Output
     })
 }
 
+/// Cache cleanup worker - runs periodically to enforce cache size limits
 async fn run_cache_cleanup_worker(config: Arc<AppConfig>) {
-    info!("Cache cleanup worker started.");
+    info!("Cache cleanup worker started");
     loop {
         tokio::time::sleep(config.cache_cleanup_interval).await;
         let cache_size = get_dir_size(&config.cache_dir).await;
 
         if cache_size > config.cache_max_size_bytes {
-            info!("Cache size ({}) exceeds max ({}), cleaning up...", cache_size, config.cache_max_size_bytes);
+            info!(
+                "Cache size ({} bytes) exceeds max ({} bytes), cleaning up...",
+                cache_size, config.cache_max_size_bytes
+            );
 
-            let mut dir = match fs::read_dir(&config.cache_dir).await {
-                Ok(d) => d,
-                Err(_) => continue,
-            };
-
-            let mut entries = Vec::new();
-            while let Some(entry) = dir.next_entry().await.ok().flatten() {
-                entries.push(entry);
+            if let Err(e) = cleanup_old_cache_files(&config).await {
+                error!("Cache cleanup failed: {}", e);
             }
-
-            // Sort by modification time (oldest first) - but metadata() is async
-            // We'll need to collect metadata first
-            let mut entries_with_time: Vec<(tokio::fs::DirEntry, Option<u64>)> = Vec::new();
-            for entry in entries {
-                let time = entry.metadata().await.ok()
-                    .and_then(|m| m.modified().ok())
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs());
-                entries_with_time.push((entry, time));
-            }
-
-            entries_with_time.sort_by_key(|(_, time)| *time);
-
-            let mut freed_space = 0;
-            for (entry, _) in entries_with_time {
-                if cache_size - freed_space <= config.cache_max_size_bytes {
-                    break;
-                }
-                if let Ok(metadata) = entry.metadata().await {
-                    let file_size = metadata.len();
-                    if fs::remove_file(entry.path()).await.is_ok() {
-                        freed_space += file_size;
-                    }
-                }
-            }
-            info!("Cache cleanup finished, freed {} bytes", freed_space);
         }
     }
 }
 
+/// Remove oldest cache files until size is under limit
+async fn cleanup_old_cache_files(config: &AppConfig) -> Result<(), String> {
+    let mut dir = fs::read_dir(&config.cache_dir)
+        .await
+        .map_err(|e| format!("Failed to read cache dir: {}", e))?;
+
+    let mut entries = Vec::new();
+    while let Some(entry) = dir.next_entry().await.ok().flatten() {
+        entries.push(entry);
+    }
+
+    // Collect metadata with modification time
+    let mut entries_with_time: Vec<(tokio::fs::DirEntry, Option<u64>)> = Vec::new();
+    for entry in entries {
+        let time = entry
+            .metadata()
+            .await
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs());
+        entries_with_time.push((entry, time));
+    }
+
+    // Sort by modification time (oldest first)
+    entries_with_time.sort_by_key(|(_, time)| *time);
+
+    let target_size = (config.cache_max_size_bytes as f64 * 0.8) as u64; // Clean to 80% of max
+    let mut current_size = get_dir_size(&config.cache_dir).await;
+    let mut freed_space = 0;
+
+    for (entry, _) in entries_with_time {
+        if current_size <= target_size {
+            break;
+        }
+        if let Ok(metadata) = entry.metadata().await {
+            let file_size = metadata.len();
+            if fs::remove_file(entry.path()).await.is_ok() {
+                freed_space += file_size;
+                current_size -= file_size;
+            }
+        }
+    }
+
+    info!("Cache cleanup finished, freed {} bytes", freed_space);
+    Ok(())
+}
+
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
+    // Initialize logging
     let subscriber = fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
@@ -235,23 +491,75 @@ async fn main() -> std::io::Result<()> {
         eprintln!("Failed to initialise tracing subscriber: {e}");
     }
 
+    // Load configuration
     let config = Arc::new(AppConfig::from_env());
     fs::create_dir_all(&config.cache_dir).await?;
 
-    let worker_config = config.clone();
-    tokio::spawn(run_cache_cleanup_worker(worker_config));
-
     info!("Starting edge server...");
+    info!("Edge ID: {}", config.edge_id);
     info!("Origin URL: {}", config.origin_url);
     info!("Cache directory: {:?}", config.cache_dir);
+    if let Some(ref geo) = config.geo_location {
+        info!("Geographic location: {}", geo);
+    }
 
+    // Initialize metrics
+    let metrics = Arc::new(EdgeMetrics::new());
+
+    // Initialize stale cache manager (1 hour TTL, 2 hours stale-while-revalidate window)
+    let stale_cache = Arc::new(StaleCacheManager::new(
+        3600,  // 1 hour fresh
+        7200,  // 2 hours stale-while-revalidate
+    ));
+
+    // Initialize request coalescer
+    let coalescer = Arc::new(RequestCoalescer::new());
+
+    // Start cache cleanup worker
+    let cleanup_config = config.clone();
+    tokio::spawn(run_cache_cleanup_worker(cleanup_config));
+
+    // Start stale cache cleanup worker
+    let stale_cleanup = stale_cache.clone();
+    tokio::spawn(async move {
+        info!("Stale cache cleanup worker started");
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(300)).await; // Every 5 minutes
+            stale_cleanup.cleanup_expired();
+        }
+    });
+
+    // Start health monitor
+    if config.health_check_interval_s > 0 {
+        let health_monitor = HealthMonitor::new(config.clone(), metrics.clone());
+        tokio::spawn(async move {
+            health_monitor.run().await;
+        });
+    }
+
+    // Start prefetch worker
+    if config.enable_prefetch {
+        let prefetch_worker = PrefetchWorker::new(config.clone());
+        tokio::spawn(async move {
+            prefetch_worker.run().await;
+        });
+    }
+
+    // Start HTTP server
+    let port = config.port;
     HttpServer::new(move || {
         App::new()
             .app_data(web::Data::new(config.clone()))
+            .app_data(web::Data::new(metrics.clone()))
+            .app_data(web::Data::new(stale_cache.clone()))
+            .app_data(web::Data::new(coalescer.clone()))
             .route("/media/{tail:.*}", web::get().to(get_file))
             .route("/cache-invalidate", web::post().to(invalidate_cache))
+            .route("/push-file/{tail:.*}", web::put().to(push_file))
+            .route("/health", web::get().to(health_check))
+            .route("/metrics", web::get().to(get_metrics))
     })
-    .bind("0.0.0.0:8081")?
+    .bind(format!("0.0.0.0:{}", port))?
     .run()
     .await
 }
