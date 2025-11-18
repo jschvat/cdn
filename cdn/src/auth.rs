@@ -92,21 +92,40 @@ pub fn verify_password(password: &str, stored: &str) -> bool {
 }
 
 #[derive(Serialize, Deserialize)]
-pub struct Claims { pub sub: i32, pub exp: usize, pub iat: usize }
+pub struct Claims { pub sub: i32, pub jti: String, pub exp: usize, pub iat: usize }
 
-fn ttl_minutes() -> i64 { env::var("ACCESS_TOKEN_TTL_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(15) }
+fn ttl_minutes() -> i64 { env::var("ACCESS_TOKEN_TTL_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(2) }
 fn refresh_ttl_days() -> i64 { env::var("REFRESH_TOKEN_TTL_DAYS").ok().and_then(|v| v.parse().ok()).unwrap_or(30) }
 
-pub fn mint_access(user_id: i32) -> Result<String, String> {
+pub fn mint_access(user_id: i32) -> Result<(String, String, chrono::DateTime<Utc>), String> {
     let now = Utc::now();
     let exp = now + ChronoDuration::minutes(ttl_minutes());
-    let claims = Claims { sub: user_id, iat: now.timestamp() as usize, exp: exp.timestamp() as usize };
-    jsonwebtoken::encode(&Header::new(Algorithm::HS256), &claims, &EncodingKey::from_secret(ACCESS_SECRET.as_bytes())).map_err(|e| e.to_string())
+    let mut rand_bytes = [0u8; 16];
+    OsRng.fill_bytes(&mut rand_bytes);
+    let jti = hex::encode(rand_bytes);
+    let claims = Claims { sub: user_id, jti: jti.clone(), iat: now.timestamp() as usize, exp: exp.timestamp() as usize };
+    let token = jsonwebtoken::encode(&Header::new(Algorithm::HS256), &claims, &EncodingKey::from_secret(ACCESS_SECRET.as_bytes())).map_err(|e| e.to_string())?;
+    Ok((token, jti, exp))
 }
 
 pub fn verify_access(token: &str) -> Result<Claims, String> {
     let data = jsonwebtoken::decode::<Claims>(token, &DecodingKey::from_secret(ACCESS_SECRET.as_bytes()), &Validation::new(Algorithm::HS256)).map_err(|e| e.to_string())?;
     Ok(data.claims)
+}
+
+/// Verify access token and check blacklist
+pub fn verify_access_with_blacklist(
+    token: &str,
+    pool: &Pool<ConnectionManager<PgConnection>>,
+) -> Result<Claims, String> {
+    let claims = verify_access(token)?;
+
+    // Check if token is blacklisted
+    if is_token_blacklisted(pool, &claims.jti)? {
+        return Err("Token has been revoked".to_string());
+    }
+
+    Ok(claims)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -155,4 +174,73 @@ impl FromRequest for UserAuth {
             .map(|c| UserAuth(c.sub));
         std::future::ready(result)
     }
+}
+
+// Token blacklist functions
+use diesel::prelude::*;
+use diesel::r2d2::{ConnectionManager, Pool};
+use crate::models::{TokenBlacklist, NewTokenBlacklist};
+use crate::schema::token_blacklist;
+
+/// Check if a token JTI is blacklisted
+pub fn is_token_blacklisted(
+    pool: &Pool<ConnectionManager<PgConnection>>,
+    jti: &str,
+) -> Result<bool, String> {
+    let mut conn = pool.get()
+        .map_err(|e| format!("Failed to get DB connection: {}", e))?;
+
+    let result = token_blacklist::table
+        .filter(token_blacklist::jti.eq(jti))
+        .select(TokenBlacklist::as_select())
+        .first::<TokenBlacklist>(&mut conn)
+        .optional()
+        .map_err(|e| format!("Database error: {}", e))?;
+
+    Ok(result.is_some())
+}
+
+/// Add a token to the blacklist
+pub fn blacklist_token(
+    pool: &Pool<ConnectionManager<PgConnection>>,
+    jti: String,
+    user_id: i32,
+    token_type: &str,
+    expires_at: chrono::DateTime<Utc>,
+    reason: Option<String>,
+) -> Result<(), String> {
+    let mut conn = pool.get()
+        .map_err(|e| format!("Failed to get DB connection: {}", e))?;
+
+    let new_blacklist_entry = NewTokenBlacklist {
+        jti,
+        user_id,
+        token_type: token_type.to_string(),
+        expires_at: expires_at.naive_utc(),
+        reason,
+    };
+
+    diesel::insert_into(token_blacklist::table)
+        .values(&new_blacklist_entry)
+        .execute(&mut conn)
+        .map_err(|e| format!("Failed to blacklist token: {}", e))?;
+
+    Ok(())
+}
+
+/// Clean up expired blacklist entries (should be run periodically)
+pub fn cleanup_expired_blacklist(
+    pool: &Pool<ConnectionManager<PgConnection>>,
+) -> Result<usize, String> {
+    let mut conn = pool.get()
+        .map_err(|e| format!("Failed to get DB connection: {}", e))?;
+
+    let now = Utc::now().naive_utc();
+    let deleted = diesel::delete(
+        token_blacklist::table.filter(token_blacklist::expires_at.lt(now))
+    )
+    .execute(&mut conn)
+    .map_err(|e| format!("Failed to cleanup blacklist: {}", e))?;
+
+    Ok(deleted)
 }

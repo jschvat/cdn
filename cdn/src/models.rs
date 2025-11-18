@@ -21,6 +21,8 @@ pub struct File {
     pub view_count: i64,
     pub download_count: i64,
     pub total_bytes_served: i64,
+    pub content_type: Option<String>,
+    pub file_size: Option<i64>,
 }
 
 #[derive(Insertable, Debug, Deserialize, Clone)]
@@ -34,6 +36,8 @@ pub struct NewFile {
     pub compressed_filepath: Option<String>,
     pub owner_user_id: Option<i32>,
     pub visibility: i16,
+    pub content_type: Option<String>,
+    pub file_size: Option<i64>,
 }
 
 #[derive(Queryable, Selectable, Debug, Serialize, Clone)]
@@ -215,4 +219,27 @@ pub struct NewUserQuota {
     pub user_id: i32,
     pub storage_limit_bytes: Option<i64>,
     pub bandwidth_limit_bytes: Option<i64>,
+}
+
+#[derive(Queryable, Selectable, Debug)]
+#[diesel(table_name = crate::schema::token_blacklist)]
+#[diesel(check_for_backend(diesel::pg::Pg))]
+pub struct TokenBlacklist {
+    pub id: i32,
+    pub jti: String,
+    pub user_id: i32,
+    pub token_type: String,
+    pub revoked_at: chrono::NaiveDateTime,
+    pub expires_at: chrono::NaiveDateTime,
+    pub reason: Option<String>,
+}
+
+#[derive(Insertable)]
+#[diesel(table_name = crate::schema::token_blacklist)]
+pub struct NewTokenBlacklist {
+    pub jti: String,
+    pub user_id: i32,
+    pub token_type: String,
+    pub expires_at: chrono::NaiveDateTime,
+    pub reason: Option<String>,
 }

@@ -6,6 +6,7 @@ use diesel::OptionalExtension;
 use tracing::{error, instrument};
 
 use crate::auth::UserAuth;
+use crate::cache::FileCache;
 use crate::models::{File, ImageVariantRecord};
 use crate::schema::{files, image_variants};
 use crate::types::*;
@@ -19,6 +20,7 @@ pub async fn list_files(
     req: HttpRequest,
     query: web::Query<FileListQuery>,
     pool: web::Data<Pool<ConnectionManager<PgConnection>>>,
+    config: web::Data<AppConfig>,
 ) -> impl Responder {
     let params = query.into_inner();
     let mine = params.mine.unwrap_or(false);
@@ -44,14 +46,31 @@ pub async fn list_files(
             Ok(Ok(records)) => {
                 let summaries: Vec<FileSummary> = records
                     .into_iter()
-                    .map(|file| FileSummary {
-                        id: file.id,
-                        filename: file.filename,
-                        uploaded_at: file.uploaded_at,
-                        visibility: file.visibility,
-                        thumbnail_filepath: file.thumbnail_filepath,
-                        web_optimized_filepath: file.web_optimized_filepath,
-                        compressed_filepath: file.compressed_filepath,
+                    .map(|file| {
+                        let cdn_url = format!("{}/media/{}",
+                            config.public_base_url().unwrap_or(""),
+                            file.filepath
+                        );
+                        let thumbnail_url = file.thumbnail_filepath.as_ref().map(|thumb| {
+                            format!("{}/media/{}",
+                                config.public_base_url().unwrap_or(""),
+                                thumb
+                            )
+                        });
+
+                        FileSummary {
+                            id: file.id,
+                            filename: file.filename,
+                            content_type: file.content_type.unwrap_or_else(|| "application/octet-stream".to_string()),
+                            size: file.file_size.unwrap_or(0),
+                            upload_date: file.uploaded_at,
+                            cdn_url,
+                            thumbnail_url,
+                            visibility: file.visibility,
+                            thumbnail_filepath: file.thumbnail_filepath,
+                            web_optimized_filepath: file.web_optimized_filepath,
+                            compressed_filepath: file.compressed_filepath,
+                        }
                     })
                     .collect();
                 HttpResponse::Ok().json(summaries)
@@ -68,6 +87,7 @@ pub async fn update_file(
     file_id: web::Path<i32>,
     pool: web::Data<Pool<ConnectionManager<PgConnection>>>,
     config: web::Data<AppConfig>,
+    cache: web::Data<FileCache>,
     auth: UserAuth,
     payload: web::Json<UpdateFileRequest>,
 ) -> impl Responder {
@@ -127,6 +147,9 @@ pub async fn update_file(
     .await
     {
         Ok(_) => {
+            // Invalidate origin cache for this file
+            cache.invalidate_file(file_id).await;
+
             // If visibility changed, invalidate edge caches
             if visibility_changed {
                 tokio::spawn(async move {

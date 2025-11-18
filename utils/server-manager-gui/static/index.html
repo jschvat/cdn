@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>CDN Server Manager</title>
+    <link rel="stylesheet" href="style.css">
+</head>
+<body>
+    <div class="container">
+        <header>
+            <h1>🚀 CDN Server Manager</h1>
+            <div class="header-controls">
+                <button class="btn btn-secondary" onclick="refreshAll()">🔄 Refresh</button>
+                <div class="auto-refresh">
+                    <label>
+                        <input type="checkbox" id="autoRefresh" checked onchange="toggleAutoRefresh()">
+                        Auto-refresh (5s)
+                    </label>
+                </div>
+            </div>
+        </header>
+
+        <div class="tabs">
+            <button class="tab-btn active" onclick="showTab('services')">Services</button>
+            <button class="tab-btn" onclick="showTab('registry')">Registry</button>
+            <button class="tab-btn" onclick="showTab('logs')">Logs</button>
+        </div>
+
+        <!-- Services Tab -->
+        <div id="services-tab" class="tab-content active">
+            <div class="services-grid" id="servicesGrid">
+                <!-- Services will be loaded here -->
+            </div>
+        </div>
+
+        <!-- Registry Tab -->
+        <div id="registry-tab" class="tab-content">
+            <div class="registry-container" id="registryContainer">
+                <!-- Registry will be loaded here -->
+            </div>
+        </div>
+
+        <!-- Logs Tab -->
+        <div id="logs-tab" class="tab-content">
+            <div class="logs-controls">
+                <label for="logService">Select Service:</label>
+                <select id="logService" onchange="loadLogs()">
+                    <option value="backend">Backend API</option>
+                    <option value="frontend">Frontend</option>
+                    <option value="edge">Edge Server</option>
+                    <option value="storage">Storage Server</option>
+                </select>
+                <button class="btn btn-secondary" onclick="loadLogs()">Refresh Logs</button>
+            </div>
+            <div class="logs-viewer">
+                <pre id="logsContent">Select a service and click Refresh Logs</pre>
+            </div>
+        </div>
+
+        <!-- Toast Notification -->
+        <div id="toast" class="toast"></div>
+    </div>
+
+    <script src="script.js"></script>
+</body>
+</html>

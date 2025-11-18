@@ -73,12 +73,21 @@ pub async fn register(
     };
 
     let (refresh_raw, _jti, exp) = match auth::mint_refresh(user.id) { Ok(v) => v, Err(e) => return HttpResponse::InternalServerError().body(e) };
-    let access = match auth::mint_access(user.id) { Ok(t) => t, Err(e) => return HttpResponse::InternalServerError().body(e) };
+    let (access, _access_jti, _access_exp) = match auth::mint_access(user.id) { Ok(t) => t, Err(e) => return HttpResponse::InternalServerError().body(e) };
     let token_hash = format!("{:x}", sha2::Sha256::digest(refresh_raw.as_bytes()));
     let user_agent = auth::extract_user_agent(&req);
     let token_hash_clone = token_hash.clone();
     let user_id_val = user.id;
-    let mut conn2 = pool.get().unwrap();
+
+    let mut conn2 = match pool.get() {
+        Ok(c) => c,
+        Err(e) => {
+            error!(email=%email, error=%e, "Failed to get DB connection for refresh token storage");
+            return HttpResponse::ServiceUnavailable()
+                .body("Service temporarily unavailable - please try again");
+        }
+    };
+
     let _ = web::block(move || {
         diesel::insert_into(crate::schema::refresh_tokens::table)
             .values(NewRefreshToken {
@@ -140,7 +149,7 @@ pub async fn login(
         return HttpResponse::Unauthorized().body("Invalid credentials");
     }
 
-    let access = match auth::mint_access(user.id) {
+    let (access, _access_jti, _access_exp) = match auth::mint_access(user.id) {
         Ok(t) => t,
         Err(e) => {
             error!(user_id=user.id, email=%email, error=%e, "login failed: unable to mint access token");
@@ -158,7 +167,16 @@ pub async fn login(
     let user_agent = auth::extract_user_agent(&req);
     let token_hash_clone = token_hash.clone();
     let user_id_val = user.id;
-    let mut conn2 = pool.get().unwrap();
+
+    let mut conn2 = match pool.get() {
+        Ok(c) => c,
+        Err(e) => {
+            error!(user_id=user.id, email=%email, error=%e, "Failed to get DB connection for refresh token storage");
+            return HttpResponse::ServiceUnavailable()
+                .body("Service temporarily unavailable - please try again");
+        }
+    };
+
     let _ = web::block(move || {
         diesel::insert_into(crate::schema::refresh_tokens::table)
             .values(NewRefreshToken {
@@ -202,7 +220,16 @@ pub async fn refresh_token(
     let new_hash_clone = new_hash.clone();
     let user_id_val = claims.sub;
     let existing_id = existing.id;
-    let mut conn2 = pool.get().unwrap();
+
+    let mut conn2 = match pool.get() {
+        Ok(c) => c,
+        Err(e) => {
+            error!(user_id=claims.sub, error=%e, "Failed to get DB connection for token rotation");
+            return HttpResponse::ServiceUnavailable()
+                .body("Service temporarily unavailable - please try again");
+        }
+    };
+
     let _ = web::block(move || {
         let _ = diesel::update(crate::schema::refresh_tokens::table.find(existing_id))
             .set(crate::schema::refresh_tokens::revoked_at.eq(chrono::Utc::now()))
@@ -216,7 +243,7 @@ pub async fn refresh_token(
             })
             .execute(&mut conn2)
     }).await;
-    let access = match auth::mint_access(claims.sub) {
+    let (access, _access_jti, _access_exp) = match auth::mint_access(claims.sub) {
         Ok(t) => t,
         Err(e) => {
             error!(user_id=claims.sub, error=%e, "refresh failed: unable to mint access token");
@@ -227,9 +254,11 @@ pub async fn refresh_token(
 }
 
 pub async fn logout(
+    req: HttpRequest,
     pool: web::Data<Pool<ConnectionManager<PgConnection>>>,
     payload: web::Json<RefreshRequest>,
 ) -> impl Responder {
+    // Revoke refresh token in database
     let token_hash = format!("{:x}", sha2::Sha256::digest(payload.refresh_token.as_bytes()));
     let mut conn = match pool.get() { Ok(c) => c, Err(e) => return HttpResponse::InternalServerError().body(e.to_string()) };
     let _ = web::block(move || {
@@ -239,6 +268,47 @@ pub async fn logout(
             .set(crate::schema::refresh_tokens::revoked_at.eq(chrono::Utc::now()))
             .execute(&mut conn)
     }).await;
+
+    // Blacklist refresh token JTI
+    if let Ok(refresh_claims) = auth::verify_refresh(&payload.refresh_token) {
+        let exp = chrono::DateTime::from_timestamp(refresh_claims.exp as i64, 0)
+            .unwrap_or_else(|| chrono::Utc::now() + chrono::Duration::days(30));
+
+        if let Err(e) = auth::blacklist_token(
+            &pool,
+            refresh_claims.jti,
+            refresh_claims.sub,
+            "refresh",
+            exp,
+            Some("User logout".to_string()),
+        ) {
+            warn!("Failed to blacklist refresh token: {}", e);
+        }
+    }
+
+    // Blacklist access token JTI if provided
+    if let Some(auth_header) = req.headers().get(actix_web::http::header::AUTHORIZATION) {
+        if let Ok(auth_str) = auth_header.to_str() {
+            if let Some(token) = auth_str.strip_prefix("Bearer ") {
+                if let Ok(access_claims) = auth::verify_access(token) {
+                    let exp = chrono::DateTime::from_timestamp(access_claims.exp as i64, 0)
+                        .unwrap_or_else(|| chrono::Utc::now() + chrono::Duration::minutes(15));
+
+                    if let Err(e) = auth::blacklist_token(
+                        &pool,
+                        access_claims.jti,
+                        access_claims.sub,
+                        "access",
+                        exp,
+                        Some("User logout".to_string()),
+                    ) {
+                        warn!("Failed to blacklist access token: {}", e);
+                    }
+                }
+            }
+        }
+    }
+
     HttpResponse::Ok().finish()
 }
 

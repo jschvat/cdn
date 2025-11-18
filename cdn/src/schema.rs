@@ -38,6 +38,9 @@ diesel::table! {
         view_count -> Int8,
         download_count -> Int8,
         total_bytes_served -> Int8,
+        #[max_length = 255]
+        content_type -> Nullable<Varchar>,
+        file_size -> Nullable<Int8>,
     }
 }
 
@@ -94,6 +97,21 @@ diesel::table! {
 }
 
 diesel::table! {
+    token_blacklist (id) {
+        id -> Int4,
+        #[max_length = 255]
+        jti -> Varchar,
+        user_id -> Int4,
+        #[max_length = 20]
+        token_type -> Varchar,
+        revoked_at -> Timestamp,
+        expires_at -> Timestamp,
+        #[max_length = 255]
+        reason -> Nullable<Varchar>,
+    }
+}
+
+diesel::table! {
     user_quotas (user_id) {
         user_id -> Int4,
         storage_limit_bytes -> Int8,
@@ -122,6 +140,7 @@ diesel::joinable!(image_variants -> files (file_id));
 diesel::joinable!(refresh_tokens -> users (user_id));
 diesel::joinable!(short_links -> files (file_id));
 diesel::joinable!(short_links -> image_variants (variant_id));
+diesel::joinable!(token_blacklist -> users (user_id));
 diesel::joinable!(user_quotas -> users (user_id));
 
 diesel::allow_tables_to_appear_in_same_query!(
@@ -132,6 +151,7 @@ diesel::allow_tables_to_appear_in_same_query!(
     refresh_tokens,
     short_links,
     storage_nodes,
+    token_blacklist,
     user_quotas,
     users,
 );

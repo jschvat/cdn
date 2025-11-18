@@ -40,6 +40,18 @@ pub(crate) fn default_web_presets() -> Vec<ResizePreset> {
             max_height: 600,
             quality: 78,
         },
+        ResizePreset {
+            label: "web-640".to_string(),
+            max_width: 640,
+            max_height: 480,
+            quality: 75,
+        },
+        ResizePreset {
+            label: "web-480".to_string(),
+            max_width: 480,
+            max_height: 360,
+            quality: 72,
+        },
     ]
 }
 
@@ -260,6 +272,7 @@ pub struct AppConfig {
     pub(crate) audio_presets: Vec<AudioPreset>,
     pub(crate) ffmpeg_path: PathBuf,
     pub(crate) storage_nodes: Vec<String>,
+    pub edge_servers: Vec<String>,
 }
 
 impl AppConfig {
@@ -339,6 +352,16 @@ impl AppConfig {
             })
             .unwrap_or_default();
 
+        let edge_servers = env::var("EDGE_SERVERS")
+            .ok()
+            .map(|s| {
+                s.split(',')
+                    .map(|url| url.trim().to_string())
+                    .filter(|url| !url.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+
         Self {
             uploads_root: uploads_root.clone(),
             images_path: env_path("UPLOAD_PATH_IMAGES", uploads_root.join("images")),
@@ -367,6 +390,7 @@ impl AppConfig {
             enable_avif,
             avif_quality,
             storage_nodes,
+            edge_servers,
         }
     }
 

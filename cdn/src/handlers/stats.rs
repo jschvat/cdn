@@ -3,6 +3,7 @@ use chrono::Utc;
 use diesel::prelude::*;
 use diesel::r2d2::{ConnectionManager, Pool};
 use serde::Serialize;
+use serde_json::json;
 use std::path::Path;
 
 use crate::models::ImageVariantRecord;
@@ -165,8 +166,11 @@ pub async fn get_user_stats(
         "total_files": total_files,
         "public_files": public_files,
         "storage_used": storage_used,
+        "total_size_bytes": total_bytes,
         "storage_bytes": total_bytes,
-        "bandwidth": "N/A", // Would require request logging infrastructure
+        "total_bandwidth_bytes": 0, // Would require request logging infrastructure
+        "bandwidth": "N/A",
+        "unique_visitors": 0, // Would require analytics infrastructure
     }))
 }
 
@@ -192,9 +196,59 @@ fn format_bytes(bytes: u64) -> String {
 pub async fn cache_stats(cache: web::Data<crate::cache::FileCache>) -> impl Responder {
     let stats = cache.stats();
     HttpResponse::Ok().json(serde_json::json!({
-        "file_metadata_cached": stats.file_metadata_size,
-        "checksum_cache_size": stats.checksum_cache_size,
-        "slug_cache_size": stats.slug_cache_size,
+        "cache_sizes": {
+            "file_metadata": stats.file_metadata_size,
+            "checksums": stats.checksum_cache_size,
+            "slugs": stats.slug_cache_size,
+        },
+        "performance": {
+            "total_hits": stats.total_hits,
+            "total_misses": stats.total_misses,
+            "hit_rate_percent": format!("{:.2}", stats.hit_rate),
+        },
+        "breakdown": {
+            "file_cache": {
+                "hits": stats.file_hits,
+                "misses": stats.file_misses,
+            },
+            "checksum_cache": {
+                "hits": stats.checksum_hits,
+                "misses": stats.checksum_misses,
+            },
+            "slug_cache": {
+                "hits": stats.slug_hits,
+                "misses": stats.slug_misses,
+            },
+        },
+        "operations": {
+            "invalidations": stats.invalidations,
+            "warmups": stats.warmups,
+        },
         "status": "healthy",
     }))
+}
+
+pub async fn health_check(pool: web::Data<Pool<ConnectionManager<PgConnection>>>) -> impl Responder {
+    // Check database connectivity
+    let db_ok = match pool.get() {
+        Ok(mut conn) => {
+            // Try a simple query
+            diesel::sql_query("SELECT 1")
+                .execute(&mut conn)
+                .is_ok()
+        }
+        Err(_) => false,
+    };
+
+    if db_ok {
+        HttpResponse::Ok().json(json!({
+            "status": "healthy",
+            "database": "ok"
+        }))
+    } else {
+        HttpResponse::ServiceUnavailable().json(json!({
+            "status": "unhealthy",
+            "database": "error"
+        }))
+    }
 }

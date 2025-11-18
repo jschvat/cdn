@@ -6,7 +6,7 @@ use diesel::result::Error as DieselError;
 use futures_util::stream::StreamExt;
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use tracing::{error, instrument};
+use tracing::{error, instrument, warn};
 use uuid::Uuid;
 
 use crate::job_processor::{Job, JobProcessor};
@@ -33,17 +33,23 @@ pub async fn upload_file(
     // Anonymous uploads will have owner_id = None and default to private visibility
     let owner_id = auth_user_id(&req);
 
-    if config.storage_nodes.is_empty() {
-        error!("No storage nodes configured");
-        return HttpResponse::InternalServerError().body("Storage not configured");
-    }
+    // Note: We don't check config.storage_nodes here because storage nodes
+    // can also come from the database (via service registry). The actual check
+    // happens in select_storage_node() which tries DB first, then config fallback.
 
     let mut pending_uploads = Vec::new();
     let mut deduplicated_records = Vec::new();
     let mut errors = Vec::new();
 
     while let Some(Ok(mut field)) = payload.next().await {
-        let content_disposition = field.content_disposition().cloned().unwrap();
+        let content_disposition = match field.content_disposition() {
+            Some(cd) => cd.clone(),
+            None => {
+                warn!("Multipart field missing Content-Disposition header, skipping field");
+                errors.push("Multipart field missing Content-Disposition header".to_string());
+                continue;
+            }
+        };
         let filename = content_disposition.get_filename().map(sanitize_filename).unwrap_or_else(|| Uuid::new_v4().to_string());
         let mime_type = field.content_type().cloned();
 
@@ -90,8 +96,15 @@ pub async fn upload_file(
         };
         let upload_url = format!("{}/chunks/{}", storage_node, checksum);
 
-        let client = reqwest::Client::new();
-        let res = client.put(&upload_url).body(file_bytes).send().await;
+        let client = crate::http_client::get_client();
+        let res = super::helpers::create_signed_request(
+            client,
+            reqwest::Method::PUT,
+            &upload_url,
+            file_bytes.to_vec(),
+        )
+        .send()
+        .await;
 
         match res {
             Ok(response) if response.status().is_success() => {
@@ -104,6 +117,8 @@ pub async fn upload_file(
                     compressed_filepath: None,
                     owner_user_id: owner_id,
                     visibility: if owner_id.is_some() { 1 } else { 0 }, // Unlisted for authenticated, private for anonymous
+                    content_type: mime_type.as_ref().map(|m| m.to_string()),
+                    file_size: Some(file_bytes.len() as i64),
                 };
                 pending_uploads.push((new_file, storage_node.clone(), mime_type));
             }

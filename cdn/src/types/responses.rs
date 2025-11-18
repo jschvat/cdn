@@ -11,7 +11,11 @@ pub struct AuthResponse {
 pub struct FileSummary {
     pub(crate) id: i32,
     pub(crate) filename: String,
-    pub(crate) uploaded_at: DateTime<Utc>,
+    pub(crate) content_type: String,
+    pub(crate) size: i64,
+    pub(crate) upload_date: DateTime<Utc>,
+    pub(crate) cdn_url: String,
+    pub(crate) thumbnail_url: Option<String>,
     pub(crate) visibility: i16,
     pub(crate) thumbnail_filepath: Option<String>,
     pub(crate) web_optimized_filepath: Option<String>,

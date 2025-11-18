@@ -167,6 +167,45 @@ pub async fn resolve_short_link(
     pool: web::Data<Pool<ConnectionManager<PgConnection>>>,
 ) -> Result<HttpResponse, actix_web::Error> {
     let slug_value = slug.into_inner();
+
+    // Parse slug and optional size parameter
+    // Supports formats:
+    //   - "abc123_480"       -> base: "abc123", size: "web-480"
+    //   - "abc123_stub_480"  -> base: "abc123", size: "web-480"
+    //   - "abc123_640"       -> base: "abc123", size: "web-640"
+    //   - "abc123_stub_640"  -> base: "abc123", size: "web-640"
+    let (base_slug, size_label) = if slug_value.contains("_stub_") {
+        // Handle "abc123_stub_480" format
+        if let Some(stub_pos) = slug_value.find("_stub_") {
+            let potential_slug = &slug_value[..stub_pos];
+            let potential_size = &slug_value[stub_pos + 6..]; // Skip "_stub_"
+
+            // Validate size parameter
+            if potential_size == "480" || potential_size == "640" || potential_size == "800" ||
+               potential_size == "1280" || potential_size == "1920" {
+                (potential_slug.to_string(), Some(format!("web-{}", potential_size)))
+            } else {
+                (slug_value.clone(), None)
+            }
+        } else {
+            (slug_value.clone(), None)
+        }
+    } else if let Some(underscore_pos) = slug_value.rfind('_') {
+        // Handle "abc123_480" format
+        let potential_slug = &slug_value[..underscore_pos];
+        let potential_size = &slug_value[underscore_pos + 1..];
+
+        // Validate size parameter
+        if potential_size == "480" || potential_size == "640" || potential_size == "800" ||
+           potential_size == "1280" || potential_size == "1920" {
+            (potential_slug.to_string(), Some(format!("web-{}", potential_size)))
+        } else {
+            (slug_value.clone(), None)
+        }
+    } else {
+        (slug_value.clone(), None)
+    };
+
     let pool_clone = pool.clone();
 
     let result = web::block(
@@ -174,7 +213,7 @@ pub async fn resolve_short_link(
             let mut conn = pool_clone.get().map_err(|e| e.to_string())?;
 
             let link = short_links::table
-                .filter(short_links::slug.eq(&slug_value))
+                .filter(short_links::slug.eq(&base_slug))
                 .select(ShortLink::as_select())
                 .first::<ShortLink>(&mut conn)
                 .optional()
@@ -189,7 +228,21 @@ pub async fn resolve_short_link(
                 }
             }
 
-            let variant = if let Some(variant_id) = link.variant_id {
+            // Get the file_id for the link
+            let file_id = link.file_id.ok_or_else(|| "NOT_FOUND".to_string())?;
+
+            // If a size label is specified, try to find that variant
+            let variant = if let Some(ref label) = size_label {
+                // Look for the specific size variant
+                image_variants::table
+                    .filter(image_variants::file_id.eq(file_id))
+                    .filter(image_variants::label.eq(label))
+                    .select(ImageVariantRecord::as_select())
+                    .first::<ImageVariantRecord>(&mut conn)
+                    .optional()
+                    .map_err(|e| e.to_string())?
+            } else if let Some(variant_id) = link.variant_id {
+                // Use the variant specified in the short link
                 image_variants::table
                     .filter(image_variants::id.eq(variant_id))
                     .select(ImageVariantRecord::as_select())
@@ -201,9 +254,8 @@ pub async fn resolve_short_link(
             };
 
             let file = if variant.is_none() {
-                let file_id_value = link.file_id.ok_or_else(|| "NOT_FOUND".to_string())?;
                 files::table
-                    .filter(files::id.eq(file_id_value))
+                    .filter(files::id.eq(file_id))
                     .select(File::as_select())
                     .first::<File>(&mut conn)
                     .optional()
@@ -286,12 +338,19 @@ pub async fn resolve_short_link(
 
     match locations {
         Ok(locs) if !locs.is_empty() => {
-            let location = locs.get(rand::random::<usize>() % locs.len()).unwrap();
+            // We already checked !is_empty(), so array access is safe
+            let location = &locs[rand::random::<usize>() % locs.len()];
             let storage_url = format!("{}/chunks/{}", location.storage_node_url, file.checksum);
 
             // Proxy the file from storage node with proper MIME type and inline disposition
-            let client = reqwest::Client::new();
-            let response = client.get(&storage_url)
+            let client = crate::http_client::get_client();
+            let request = crate::handlers::files::helpers::create_signed_request(
+                client,
+                reqwest::Method::GET,
+                &storage_url,
+                Vec::new(),
+            );
+            let response = request
                 .send()
                 .await
                 .map_err(|e| error::ErrorInternalServerError(format!("Failed to fetch from storage node: {}", e)))?;

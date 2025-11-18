@@ -1,18 +1,23 @@
 mod analytics;
 mod auth;
 mod cache;
+mod csrf;
 mod db;
+// mod edge_manager;  // Temporarily disabled - incomplete implementation
 mod handlers;
 mod health_monitor;
+mod http_client;
 mod models;
+mod request_signing;
 mod schema;
+mod service_registry;
 mod types;
 pub mod job_processor;
 pub mod notification;
 
 use actix_cors::Cors;
-use actix_files::Files;
 use actix_governor::{Governor, GovernorConfigBuilder};
+use std::env;
 use actix_web::http::header::CACHE_CONTROL;
 use actix_web::middleware::{Compress, DefaultHeaders, Logger};
 use actix_web::{web, App, HttpServer};
@@ -85,16 +90,34 @@ async fn main() -> std::io::Result<()> {
 
     let job_processor = web::Data::new(JobProcessor::new(pool.clone(), Arc::new(app_config.clone())));
 
+    // Initialize service registry for edge/storage discovery
+    let service_registry = Arc::new(service_registry::ServiceRegistry::new());
+    service_registry.clone().start_health_checker();
+    tracing::info!("Service registry initialized with health checker");
+    let service_registry_data = web::Data::new(service_registry);
+
     // Start storage node health monitoring
     let health_monitor = HealthMonitor::new(pool.clone());
     health_monitor.start();
     tracing::info!("Storage node health monitor started");
 
+    // Initialize edge server manager (temporarily disabled)
+    // let edge_manager = edge_manager::EdgeManager::new();
+    // edge_manager.init_from_config(app_config.edge_servers.clone());
+    // tracing::info!("Edge server manager initialized with {} edge servers", app_config.edge_servers.len());
+    //
+    // // Start edge server health checker
+    // let edge_health_checker = edge_manager.clone();
+    // tokio::spawn(async move {
+    //     edge_manager::run_edge_health_checker(edge_health_checker).await;
+    // });
+    //
+    // let edge_manager = web::Data::new(edge_manager);
+
     HttpServer::new(move || {
         let app_pool = pool.clone();
         let config = app_config.clone();
         let cache = file_cache.clone();
-        let static_root = config.uploads_root().to_path_buf();
         let cache_header_value = config.cache_control_value();
         let governor_conf = governor_conf.clone();
         let auth_governor_conf = auth_governor_conf.clone();
@@ -110,12 +133,15 @@ async fn main() -> std::io::Result<()> {
             .wrap(prometheus.clone())
             .wrap(Logger::default())
             .wrap(cors)
+            .wrap(csrf::CsrfProtection)
             .wrap(Compress::default())
             .app_data(web::Data::new(app_pool))
             .app_data(web::Data::new(config.clone()))
             .app_data(cache.clone())
             .app_data(notification_service.clone())
             .app_data(job_processor.clone())
+            .app_data(service_registry_data.clone())
+            // .app_data(edge_manager.clone())  // Temporarily disabled
             .app_data(payload_cfg.clone())
             .service(
                 web::scope("/upload")
@@ -128,7 +154,17 @@ async fn main() -> std::io::Result<()> {
                     .route(web::get().to(handlers::list_files)),
             )
             .service(
+                web::resource("/api/files")
+                    .route(web::get().to(handlers::list_files)),
+            )
+            .service(
                 web::resource("/files/{file_id}")
+                    .route(web::get().to(handlers::download_file))
+                    .route(web::patch().to(handlers::update_file))
+                    .route(web::delete().to(handlers::delete_file)),
+            )
+            .service(
+                web::resource("/api/files/{file_id}")
                     .route(web::get().to(handlers::download_file))
                     .route(web::patch().to(handlers::update_file))
                     .route(web::delete().to(handlers::delete_file)),
@@ -161,20 +197,34 @@ async fn main() -> std::io::Result<()> {
                     .route("/files/{file_id}", web::get().to(handlers::internal_get_file))
             )
             .service(web::resource("/s/{slug}").route(web::get().to(handlers::resolve_short_link)))
+            .service(web::resource("/health").route(web::get().to(handlers::health_check)))
             .service(web::resource("/stats").route(web::get().to(handlers::get_user_stats)))
+            .service(web::resource("/api/stats").route(web::get().to(handlers::get_user_stats)))
             .service(web::resource("/admin/cache-stats").route(web::get().to(handlers::cache_stats)))
             .service(web::resource("/admin/cleanup").route(web::post().to(handlers::cleanup)))
             .service(web::resource("/admin/reprocess-image/{file_id}").route(web::post().to(handlers::reprocess_image)))
+            .service(web::resource("/admin/edge-status").route(web::get().to(handlers::get_edge_status)))
+            .service(web::resource("/admin/storage-nodes").route(web::get().to(handlers::get_storage_nodes)))
+            // Service registry/discovery endpoints
+            .service(
+                web::scope("/api/registry")
+                    .route("/register", web::post().to(handlers::registry::register_service))
+                    .route("/heartbeat", web::post().to(handlers::registry::heartbeat))
+                    .route("/services", web::get().to(handlers::registry::get_all_services))
+                    .route("/services/{service_type}", web::get().to(handlers::registry::get_services))
+                    .route("/services/{service_type}/healthy", web::get().to(handlers::registry::get_healthy_services))
+                    .route("/service/{service_id}", web::get().to(handlers::registry::get_service))
+                    .route("/service/{service_id}", web::delete().to(handlers::registry::deregister_service))
+            )
+            // Edge server routes (temporarily disabled - require edge_manager)
+            // .service(web::resource("/admin/edge-health").route(web::post().to(handlers::edge_health_report)))
+            // .service(web::resource("/admin/popular-files").route(web::get().to(handlers::get_popular_files)))
+            // .service(web::resource("/admin/push-file/{file_id}").route(web::post().to(handlers::push_file_to_edge)))
+            // .service(web::resource("/api/nearest-edge").route(web::get().to(handlers::get_nearest_edge)))
             .service(
                 web::scope("/media")
                     .wrap(DefaultHeaders::new().add((CACHE_CONTROL, cache_header_value.clone())))
-                    .service(
-                        Files::new("/", static_root.clone())
-                            .prefer_utf8(true)
-                            .use_last_modified(true)
-                            .use_etag(true)
-                            .disable_content_disposition(),
-                    ),
+                    .route("/{filepath:.*}", web::get().to(handlers::files::serve_media)),
             )
     })
     .workers(worker_count)
@@ -184,7 +234,13 @@ async fn main() -> std::io::Result<()> {
     .client_disconnect_timeout(Duration::from_secs(5))
     .max_connection_rate(1024)
     .max_connections(20_000)
-    .bind(("127.0.0.1", 8080))?
+    .bind((
+        env::var("BIND_ADDRESS").unwrap_or_else(|_| "127.0.0.1".to_string()),
+        env::var("PORT")
+            .unwrap_or_else(|_| "8080".to_string())
+            .parse::<u16>()
+            .unwrap_or(8080)
+    ))?
     .run()
     .await
 }

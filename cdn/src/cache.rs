@@ -347,3 +347,315 @@ impl FileCache {
         CacheInvalidationEvent::InvalidateFileComplete { file_id, checksum }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_cache_metrics_tracking() {
+        let cache = FileCache::new(100, 60);
+
+        // Initially all metrics should be zero
+        let stats = cache.stats();
+        assert_eq!(stats.total_hits, 0);
+        assert_eq!(stats.total_misses, 0);
+        assert_eq!(stats.hit_rate, 0.0);
+
+        // Test cache miss
+        let result = cache.get_file_metadata(1).await;
+        assert!(result.is_none());
+
+        let stats = cache.stats();
+        assert_eq!(stats.file_misses, 1);
+        assert_eq!(stats.total_misses, 1);
+
+        // Add item to cache
+        let metadata = CachedFileMetadata {
+            id: 1,
+            filename: "test.jpg".to_string(),
+            filepath: PathBuf::from("/test/path"),
+            checksum: "abc123".to_string(),
+            owner_user_id: Some(1),
+            visibility: 0,
+            file_size: Some(1024),
+        };
+        cache.set_file_metadata(metadata).await;
+
+        // Test cache hit
+        let result = cache.get_file_metadata(1).await;
+        assert!(result.is_some());
+
+        let stats = cache.stats();
+        assert_eq!(stats.file_hits, 1);
+        assert_eq!(stats.total_hits, 1);
+        assert_eq!(stats.total_misses, 1);
+        assert_eq!(stats.hit_rate, 50.0); // 1 hit, 1 miss = 50%
+    }
+
+    #[tokio::test]
+    async fn test_checksum_cache() {
+        let cache = FileCache::new(100, 60);
+
+        // Test miss
+        let result = cache.get_file_id_by_checksum("test123").await;
+        assert!(result.is_none());
+
+        let stats = cache.stats();
+        assert_eq!(stats.checksum_misses, 1);
+
+        // Add mapping
+        cache.set_checksum_mapping("test123".to_string(), 42).await;
+
+        // Test hit
+        let result = cache.get_file_id_by_checksum("test123").await;
+        assert_eq!(result, Some(42));
+
+        let stats = cache.stats();
+        assert_eq!(stats.checksum_hits, 1);
+    }
+
+    #[tokio::test]
+    async fn test_slug_cache() {
+        let cache = FileCache::new(100, 60);
+
+        // Test miss
+        let result = cache.get_short_link_target("myslug").await;
+        assert!(result.is_none());
+
+        let stats = cache.stats();
+        assert_eq!(stats.slug_misses, 1);
+
+        // Add slug mapping
+        cache.set_short_link_target("myslug".to_string(), Some(10), Some(20)).await;
+
+        // Test hit
+        let result = cache.get_short_link_target("myslug").await;
+        assert_eq!(result, Some((Some(10), Some(20))));
+
+        let stats = cache.stats();
+        assert_eq!(stats.slug_hits, 1);
+    }
+
+    #[tokio::test]
+    async fn test_cache_invalidation() {
+        let cache = FileCache::new(100, 60);
+
+        // Add item
+        let metadata = CachedFileMetadata {
+            id: 1,
+            filename: "test.jpg".to_string(),
+            filepath: PathBuf::from("/test/path"),
+            checksum: "abc123".to_string(),
+            owner_user_id: Some(1),
+            visibility: 0,
+            file_size: Some(1024),
+        };
+        cache.set_file_metadata(metadata).await;
+
+        // Verify it exists
+        assert!(cache.get_file_metadata(1).await.is_some());
+
+        // Invalidate
+        cache.invalidate_file(1).await;
+
+        // Verify it's gone
+        assert!(cache.get_file_metadata(1).await.is_none());
+
+        // Check invalidation was tracked
+        let stats = cache.stats();
+        assert_eq!(stats.invalidations, 1);
+    }
+
+    #[tokio::test]
+    async fn test_batch_invalidation() {
+        let cache = FileCache::new(100, 60);
+
+        // Add multiple items
+        for i in 1..=5 {
+            let metadata = CachedFileMetadata {
+                id: i,
+                filename: format!("test{}.jpg", i),
+                filepath: PathBuf::from(format!("/test/path{}", i)),
+                checksum: format!("checksum{}", i),
+                owner_user_id: Some(1),
+                visibility: 0,
+                file_size: Some(1024),
+            };
+            cache.set_file_metadata(metadata).await;
+        }
+
+        // Verify they exist
+        for i in 1..=5 {
+            assert!(cache.get_file_metadata(i).await.is_some());
+        }
+
+        // Batch invalidate
+        cache.invalidate_files_batch(vec![1, 2, 3]).await;
+
+        // Verify 1-3 are gone, 4-5 remain
+        assert!(cache.get_file_metadata(1).await.is_none());
+        assert!(cache.get_file_metadata(2).await.is_none());
+        assert!(cache.get_file_metadata(3).await.is_none());
+        assert!(cache.get_file_metadata(4).await.is_some());
+        assert!(cache.get_file_metadata(5).await.is_some());
+
+        let stats = cache.stats();
+        assert_eq!(stats.invalidations, 3);
+    }
+
+    #[tokio::test]
+    async fn test_complete_invalidation() {
+        let cache = FileCache::new(100, 60);
+
+        // Add file with both metadata and checksum
+        let metadata = CachedFileMetadata {
+            id: 1,
+            filename: "test.jpg".to_string(),
+            filepath: PathBuf::from("/test/path"),
+            checksum: "abc123".to_string(),
+            owner_user_id: Some(1),
+            visibility: 0,
+            file_size: Some(1024),
+        };
+        cache.set_file_metadata(metadata).await;
+
+        // Verify both exist
+        assert!(cache.get_file_metadata(1).await.is_some());
+        assert!(cache.get_file_id_by_checksum("abc123").await.is_some());
+
+        // Complete invalidation
+        cache.invalidate_file_completely(1, "abc123").await;
+
+        // Verify both are gone
+        assert!(cache.get_file_metadata(1).await.is_none());
+        assert!(cache.get_file_id_by_checksum("abc123").await.is_none());
+
+        let stats = cache.stats();
+        assert_eq!(stats.invalidations, 2); // Both file and checksum
+    }
+
+    #[tokio::test]
+    async fn test_cache_warming() {
+        let cache = FileCache::new(100, 60);
+
+        // Prepare batch of files
+        let files = vec![
+            CachedFileMetadata {
+                id: 1,
+                filename: "test1.jpg".to_string(),
+                filepath: PathBuf::from("/test/path1"),
+                checksum: "abc123".to_string(),
+                owner_user_id: Some(1),
+                visibility: 0,
+                file_size: Some(1024),
+            },
+            CachedFileMetadata {
+                id: 2,
+                filename: "test2.jpg".to_string(),
+                filepath: PathBuf::from("/test/path2"),
+                checksum: "def456".to_string(),
+                owner_user_id: Some(1),
+                visibility: 0,
+                file_size: Some(2048),
+            },
+        ];
+
+        // Warm cache
+        cache.warm_cache(files).await;
+
+        // Verify all files are cached (should be hits, not misses)
+        assert!(cache.get_file_metadata(1).await.is_some());
+        assert!(cache.get_file_metadata(2).await.is_some());
+
+        let stats = cache.stats();
+        assert_eq!(stats.warmups, 2);
+        assert_eq!(stats.file_hits, 2);
+        assert_eq!(stats.file_misses, 0);
+    }
+
+    #[tokio::test]
+    async fn test_clear_all() {
+        let cache = FileCache::new(100, 60);
+
+        // Add various items
+        let metadata = CachedFileMetadata {
+            id: 1,
+            filename: "test.jpg".to_string(),
+            filepath: PathBuf::from("/test/path"),
+            checksum: "abc123".to_string(),
+            owner_user_id: Some(1),
+            visibility: 0,
+            file_size: Some(1024),
+        };
+        cache.set_file_metadata(metadata).await;
+        cache.set_short_link_target("slug1".to_string(), Some(1), None).await;
+
+        // Verify they exist
+        assert!(cache.get_file_metadata(1).await.is_some());
+        assert!(cache.get_file_id_by_checksum("abc123").await.is_some());
+        assert!(cache.get_short_link_target("slug1").await.is_some());
+
+        // Clear all
+        cache.clear_all();
+
+        // Give cache a moment to clear
+        tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
+
+        // Verify everything is gone
+        assert!(cache.get_file_metadata(1).await.is_none());
+        assert!(cache.get_file_id_by_checksum("abc123").await.is_none());
+        assert!(cache.get_short_link_target("slug1").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_invalidation_event_handling() {
+        let cache = FileCache::new(100, 60);
+
+        // Add test data
+        let metadata = CachedFileMetadata {
+            id: 1,
+            filename: "test.jpg".to_string(),
+            filepath: PathBuf::from("/test/path"),
+            checksum: "abc123".to_string(),
+            owner_user_id: Some(1),
+            visibility: 0,
+            file_size: Some(1024),
+        };
+        cache.set_file_metadata(metadata).await;
+
+        // Create and handle invalidation event
+        let event = FileCache::create_file_invalidation_event(1);
+        cache.handle_invalidation_event(event).await;
+
+        // Verify file was invalidated
+        assert!(cache.get_file_metadata(1).await.is_none());
+    }
+
+    #[test]
+    fn test_invalidation_event_serialization() {
+        // Test that events can be serialized/deserialized for distributed coordination
+        let event = CacheInvalidationEvent::InvalidateFile { file_id: 42 };
+        let json = serde_json::to_string(&event).unwrap();
+        let deserialized: CacheInvalidationEvent = serde_json::from_str(&json).unwrap();
+
+        match deserialized {
+            CacheInvalidationEvent::InvalidateFile { file_id } => assert_eq!(file_id, 42),
+            _ => panic!("Wrong event type"),
+        }
+
+        // Test batch event
+        let event = CacheInvalidationEvent::InvalidateFilesBatch {
+            file_ids: vec![1, 2, 3]
+        };
+        let json = serde_json::to_string(&event).unwrap();
+        let deserialized: CacheInvalidationEvent = serde_json::from_str(&json).unwrap();
+
+        match deserialized {
+            CacheInvalidationEvent::InvalidateFilesBatch { file_ids } => {
+                assert_eq!(file_ids, vec![1, 2, 3]);
+            },
+            _ => panic!("Wrong event type"),
+        }
+    }
+}

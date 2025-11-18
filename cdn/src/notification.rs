@@ -24,19 +24,31 @@ impl NotificationService {
     }
 
     pub fn subscribe(&self, url: String) {
-        let mut subscribers = self.subscribers.lock().unwrap();
+        let mut subscribers = match self.subscribers.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                warn!("Mutex poisoned in subscribe(), recovering");
+                poisoned.into_inner()
+            }
+        };
         info!("New subscriber to notification service: {}", url);
         subscribers.push(url);
     }
 
     pub async fn publish(&self, event: Event) {
-        let subscribers = self.subscribers.lock().unwrap().clone();
+        let subscribers = match self.subscribers.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => {
+                warn!("Mutex poisoned in publish(), recovering");
+                poisoned.into_inner().clone()
+            }
+        };
         if subscribers.is_empty() {
             return;
         }
 
         info!("Publishing event: {:?}", event);
-        let client = reqwest::Client::new();
+        let client = crate::http_client::get_client();
 
         for subscriber in subscribers {
             let res = client.post(&subscriber).json(&event).send().await;

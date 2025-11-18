@@ -39,3 +39,5 @@ regex = "1.11.1"
 moka = { version = "0.12", features = ["future"] }
 parking_lot = "0.12"
 dashmap = "6.1"
+hmac = "0.12"
+url = "2.5"

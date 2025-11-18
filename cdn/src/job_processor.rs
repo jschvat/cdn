@@ -73,8 +73,15 @@ impl Worker {
     async fn process_image(&self, file: File) -> Result<(), String> {
         info!("Processing image: {} (ID: {})", file.filename, file.id);
 
-        let file_path = PathBuf::from(&file.filepath);
-        if !file_path.exists() {
+        // Construct full path: uploads_root/images/filepath
+        let file_path = self.config.uploads_root().join("images").join(&file.filepath);
+
+        // Check file existence using async I/O
+        let file_exists = tokio::fs::try_exists(&file_path)
+            .await
+            .unwrap_or(false);
+
+        if !file_exists {
             return Err(format!("File not found: {}", file.filepath));
         }
 
@@ -99,7 +106,8 @@ impl Worker {
         let checksum = file.checksum.clone();
         let file_path_clone = file_path.clone();
 
-        // Process image in blocking task
+        // Process image in blocking task (CPU-intensive work)
+        info!("Spawning blocking task to process image at path: {:?}", file_path_clone);
         let result = task::spawn_blocking(move || {
             Self::process_image_sync(&config, &file_path_clone, &checksum)
         }).await;
@@ -126,11 +134,23 @@ impl Worker {
     }
 
     fn process_image_sync(config: &AppConfig, source_path: &Path, checksum: &str) -> Result<Vec<VariantInfo>, String> {
-        // Load the image
-        let img = ImageReader::open(source_path)
-            .map_err(|e| format!("Failed to open image: {}", e))?
-            .decode()
+        // Load the image with format guessing
+        info!("Attempting to open image at path: {:?}", source_path);
+        info!("Path exists: {}", source_path.exists());
+        info!("Path is file: {}", source_path.is_file());
+
+        let reader = ImageReader::open(source_path)
+            .map_err(|e| format!("Failed to open image: {}", e))?;
+
+        info!("Successfully opened image, attempting to guess format...");
+        let reader_with_format = reader.with_guessed_format()
+            .map_err(|e| format!("Failed to guess image format: {}", e))?;
+
+        info!("Format guessed: {:?}", reader_with_format.format());
+        let img = reader_with_format.decode()
             .map_err(|e| format!("Failed to decode image: {}", e))?;
+
+        info!("Successfully decoded image: {}x{}", img.width(), img.height());
 
         let original_width = img.width();
         let original_height = img.height();

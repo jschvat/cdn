@@ -5,7 +5,9 @@ use diesel::OptionalExtension;
 use std::path::Path;
 use tracing::warn;
 
+use crate::http_client;
 use crate::models::File;
+use crate::request_signing;
 use crate::schema::files;
 use crate::types::AppConfig;
 
@@ -56,7 +58,7 @@ pub async fn invalidate_edge_caches(config: &AppConfig, file_path: &str) {
         return;
     }
 
-    let client = reqwest::Client::new();
+    let client = http_client::get_client();
     let token = config.admin_token.as_deref().unwrap_or("");
 
     for edge_server in &config.storage_nodes {
@@ -72,4 +74,37 @@ pub async fn invalidate_edge_caches(config: &AppConfig, file_path: &str) {
             warn!("Failed to send invalidation to edge {}: {}", edge_server, e);
         }
     }
+}
+
+/// Sign a storage request with HMAC-SHA256
+pub fn sign_storage_request(method: &str, path: &str, body: &[u8]) -> (String, i64, String) {
+    let timestamp = chrono::Utc::now().timestamp();
+    let body_hash = request_signing::hash_body(body);
+    let signature = request_signing::sign_request(method, path, timestamp, &body_hash);
+    (signature, timestamp, body_hash)
+}
+
+/// Create a signed HTTP request builder for storage operations
+pub fn create_signed_request(
+    client: &reqwest::Client,
+    method: reqwest::Method,
+    url: &str,
+    body: Vec<u8>,
+) -> reqwest::RequestBuilder {
+    // Extract path from URL
+    let parsed_url = url::Url::parse(url).expect("Invalid URL");
+    let path = parsed_url.path();
+
+    let (signature, timestamp, body_hash) = sign_storage_request(
+        method.as_str(),
+        path,
+        &body,
+    );
+
+    client
+        .request(method, url)
+        .header("X-Storage-Signature", signature)
+        .header("X-Storage-Timestamp", timestamp.to_string())
+        .header("X-Storage-Body-Hash", body_hash)
+        .body(body)
 }

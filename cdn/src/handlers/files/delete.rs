@@ -5,6 +5,7 @@ use diesel::result::Error as DieselError;
 use tracing::{error, instrument, warn};
 
 use crate::auth::UserAuth;
+use crate::cache::FileCache;
 use crate::models::{File, FileLocation};
 use crate::notification::{self, NotificationService};
 use crate::schema::files;
@@ -12,11 +13,12 @@ use crate::types::config::AppConfig;
 
 use super::is_owner;
 
-#[instrument(skip(pool, config, auth, notification_service))]
+#[instrument(skip(pool, config, auth, notification_service, cache))]
 pub async fn delete_file(
     file_id: web::Path<i32>,
     pool: web::Data<Pool<ConnectionManager<PgConnection>>>,
     config: web::Data<AppConfig>,
+    cache: web::Data<FileCache>,
     auth: UserAuth,
     notification_service: web::Data<NotificationService>,
 ) -> impl Responder {
@@ -65,10 +67,19 @@ pub async fn delete_file(
     .unwrap_or_else(|_| Ok(Vec::new()))
     .unwrap_or_default();
 
-    let client = reqwest::Client::new();
+    let client = crate::http_client::get_client();
     for location in locations {
         let url = format!("{}/chunks/{}", location.storage_node_url, file_record.checksum);
-        if let Err(e) = client.delete(&url).send().await {
+        let res = super::helpers::create_signed_request(
+            client,
+            reqwest::Method::DELETE,
+            &url,
+            Vec::new(), // DELETE has empty body
+        )
+        .send()
+        .await;
+
+        if let Err(e) = res {
             warn!("Failed to delete chunk from storage node {}: {}", location.storage_node_url, e);
         }
     }
@@ -91,6 +102,9 @@ pub async fn delete_file(
             diesel::delete(files::table.find(file_id)).execute(c)
         })
     }).await;
+
+    // Invalidate cache for this file
+    cache.invalidate_file_completely(file_id, &file_record.checksum).await;
 
     let checksum = file_record.checksum.clone();
     tokio::spawn(async move {

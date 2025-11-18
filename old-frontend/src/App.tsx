@@ -234,6 +234,11 @@ export function App() {
       if (tokens?.accessToken) {
         headers.set("Authorization", `Bearer ${tokens.accessToken}`);
       }
+      // Add CSRF protection header for state-changing requests
+      const method = options.method?.toUpperCase() || "GET";
+      if (["POST", "PUT", "PATCH", "DELETE"].includes(method)) {
+        headers.set("X-Requested-With", "XMLHttpRequest");
+      }
       init.headers = headers;
 
       const response = await fetch(apiUrl(path), init);

@@ -1,3 +1,4 @@
+mod announcement;
 mod coalescer;
 mod compression;
 mod config;
@@ -544,6 +545,51 @@ async fn main() -> std::io::Result<()> {
             prefetch_worker.run().await;
         });
     }
+
+    // Setup service announcement/discovery
+    let registry_url = std::env::var("REGISTRY_URL")
+        .unwrap_or_else(|_| config.origin_url.clone());
+    let hostname = std::env::var("HOSTNAME").unwrap_or_else(|_| {
+        hostname::get()
+            .ok()
+            .and_then(|h| h.into_string().ok())
+            .unwrap_or_else(|| "localhost".to_string())
+    });
+    let service_url = format!("http://{}:{}", hostname, config.port);
+
+    let mut metadata = std::collections::HashMap::new();
+    metadata.insert("edge_id".to_string(), config.edge_id.clone());
+    metadata.insert("cache_dir".to_string(), config.cache_dir.display().to_string());
+    if let Some(ref geo) = config.geo_location {
+        metadata.insert("geo_location".to_string(), geo.clone());
+    }
+
+    // GeoDNS metadata for dynamic service discovery
+    if let Some(ref region) = config.region {
+        metadata.insert("region".to_string(), region.clone());
+    }
+    if let Some(ref countries) = config.countries {
+        metadata.insert("countries".to_string(), countries.clone());
+    }
+    if let Some(ref ip) = config.public_ip {
+        metadata.insert("ip".to_string(), ip.clone());
+    }
+    if let Some(priority) = config.priority {
+        metadata.insert("priority".to_string(), priority.to_string());
+    }
+
+    let announcer = announcement::ServiceAnnouncer::new(
+        registry_url.clone(),
+        announcement::ServiceType::Edge,
+        service_url.clone(),
+        hostname.clone(),
+        config.port,
+        metadata,
+    );
+
+    // Start heartbeat loop
+    announcer.start_heartbeat_loop();
+    info!("Service announcer started (registry: {}, service: {})", registry_url, service_url);
 
     // Start HTTP server
     let port = config.port;

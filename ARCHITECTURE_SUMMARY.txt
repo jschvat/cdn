@@ -1,0 +1,292 @@
+================================================================================
+CDN CODEBASE ARCHITECTURE - EXECUTIVE SUMMARY
+================================================================================
+
+TECHNOLOGY STACK:
+- Language: Rust 2021 edition
+- Web Framework: Actix-web 4.11
+- Database: PostgreSQL (via Diesel ORM)
+- Caching: Moka (async-aware LRU)
+- Authentication: JWT (HS256) + Argon2
+- Image Processing: image-rs (WebP, AVIF support)
+- Monitoring: Prometheus metrics
+- Logging: tracing + structured logs
+
+================================================================================
+COMPONENT OVERVIEW
+================================================================================
+
+CDN ORIGIN SERVER (cdn/)
+├─ Port: 8080
+├─ Purpose: Metadata management, authentication, orchestration
+├─ Key Features:
+│  ├─ User registration & JWT auth (15min access, 30day refresh tokens)
+│  ├─ File upload with deduplication (SHA256)
+│  ├─ Storage node health monitoring (every 30 seconds)
+│  ├─ Async image processing (thumbnails, WebP, AVIF variants)
+│  ├─ Short link generation & resolution
+│  ├─ Access logging & analytics
+│  └─ In-memory metadata cache (10K entries, 300s TTL)
+│
+├─ Critical Path Files:
+│  ├─ src/main.rs - Entry point, route config, middleware
+│  ├─ src/auth.rs - JWT, Argon2, password validation
+│  ├─ src/cache.rs - Moka LRU with hit/miss tracking
+│  ├─ src/db.rs - PostgreSQL connection pooling
+│  ├─ src/job_processor.rs - Async image processing queue
+│  ├─ src/health_monitor.rs - Storage node health checks
+│  ├─ src/handlers/ - HTTP request handlers (auth, files, links, stats)
+│  └─ src/models.rs - Diesel ORM models (9 tables)
+│
+└─ Dependencies: 40+ (actix-web, diesel, tokio, image, sha2, etc.)
+
+STORAGE NODES (cdn-storage/)
+├─ Port: 8082
+├─ Purpose: Distributed chunk storage with health reporting
+├─ Key Features:
+│  ├─ HTTP PUT/GET/DELETE for file chunks
+│  ├─ SHA256 checksum validation
+│  ├─ HTTP Range requests (206 Partial Content)
+│  ├─ Disk space checking (>100MB free, <95% used)
+│  ├─ Health endpoint with disk stats
+│  ├─ Basic metrics (requests, bytes served)
+│  └─ ETag & Last-Modified support
+│
+├─ Critical Path Files:
+│  ├─ src/main.rs - HTTP server setup
+│  ├─ src/handlers/storage.rs - PUT/GET/DELETE logic
+│  ├─ src/disk.rs - Disk usage calculation
+│  └─ src/range.rs - HTTP Range header parsing
+│
+└─ Dependencies: 8 (actix-web, tokio, sha2, sys-info)
+
+DATABASE SCHEMA (PostgreSQL)
+├─ files (metadata, checksum, ownership, visibility, stats)
+├─ image_variants (thumbnails, WebP, AVIF, resized versions)
+├─ short_links (slug-based URL redirection)
+├─ users (email, password_hash, created_at)
+├─ refresh_tokens (JWT rotation, revocation tracking)
+├─ storage_nodes (health status, disk usage, location)
+├─ file_access_logs (analytics, audit trail)
+├─ file_locations (which node has which file)
+└─ user_quotas (storage/bandwidth limits, monthly reset)
+
+11 migrations (Oct 28 - Nov 9, 2025)
+Indexes on: owner_user_id, visibility, checksum, file_id, user_id, accessed_at
+
+================================================================================
+API SURFACE (35+ Endpoints)
+================================================================================
+
+PUBLIC (No Auth Required)
+├─ POST /upload - File upload (optional auth for ownership)
+├─ GET /files/{id} - Download file (visibility-based access)
+├─ GET /files/{id}/variants - Best variant selection
+├─ GET /s/{slug} - Resolve short link
+└─ GET /media/* - Static file serving
+
+AUTHENTICATED (JWT Required)
+├─ GET /files - List user's files
+├─ PATCH /files/{id} - Update file metadata
+├─ DELETE /files/{id} - Delete file
+├─ POST /files/{id}/short-links - Create short link
+├─ GET /files/{id}/short-links - List user's links
+├─ POST /auth/logout - Revoke refresh token
+└─ GET /auth/me - Current user info
+
+AUTH ENDPOINTS
+├─ POST /auth/register - Create account (rate: 2/sec)
+├─ POST /auth/login - Get tokens (rate: 2/sec)
+├─ POST /auth/refresh - Rotate tokens
+└─ [All rate limited: 2 req/sec, burst 5]
+
+ADMIN/INTERNAL
+├─ GET /admin/cache-stats - Cache metrics
+├─ POST /admin/reprocess-image/{id} - Regenerate variants
+├─ POST /admin/cleanup - Remove orphaned files
+├─ GET /internal/v1/files/{id} - Edge server access (token required)
+└─ GET /metrics - Prometheus metrics
+
+STORAGE NODES
+├─ PUT /chunks/{checksum} - Upload chunk
+├─ GET /chunks/{checksum} - Download chunk (Range support)
+├─ DELETE /chunks/{checksum} - Delete chunk
+├─ GET /health - Health check (disk stats, status)
+└─ GET /metrics - Operation metrics
+
+================================================================================
+SECURITY POSTURE
+================================================================================
+
+IMPLEMENTED:
+✓ Password: Argon2 + 16-byte salt + pepper
+✓ Email: Regex validation, normalized to lowercase
+✓ Filename: Sanitization (alphanumeric only)
+✓ Access Control: Visibility model (private/unlisted/public)
+✓ Ownership Checks: File operations require owner verification
+✓ Rate Limiting: General (10/sec), Auth (2/sec), Internal (1000/sec)
+✓ SQL Injection: Diesel ORM prevents all injection
+✓ Admin Auth: Bearer token for /internal/v1 endpoints
+✓ Token Rotation: Refresh tokens rotate on use
+✓ Token Revocation: Marked revoked_at on logout
+✓ Payload Limits: Max upload size checked during streaming
+✓ Type Safety: Rust compiler catches many vulnerabilities
+
+MISSING (CRITICAL):
+✗ CSRF Protection - No token or SameSite validation
+✗ TLS Between Services - Origin to storage nodes use HTTP
+✗ Request Signing - Storage operations not signed
+✗ Token Blacklist - Revoked access tokens still valid until TTL
+✗ Request Origin Validation - No Origin/Referer checks
+✗ Distributed Transactions - Risk of orphaned files
+
+RISKS:
+- Single origin server = SPOF (single point of failure)
+- Fire-and-forget access logs can silently fail
+- Admin token is a single shared secret (no rotation)
+- Short link slug can be enumerated
+- Disk space race condition on concurrent uploads
+
+================================================================================
+PERFORMANCE CHARACTERISTICS
+================================================================================
+
+CACHING:
+- File Metadata Cache: 10K capacity, 300s TTL, 150s idle
+- Checksum Cache: 20K capacity (2x for dedup)
+- Short Link Cache: 5K capacity
+- Reduces DB queries on hot files by ~80%
+
+DATABASE:
+- R2D2 connection pooling (test on checkout)
+- Async queries via web::block()
+- Partial indexes on is_healthy, visibility
+- Pre-computed stats (view_count, download_count, bytes_served)
+
+HTTP:
+- Keep-alive: 90 seconds
+- Request timeout: 30 seconds
+- Compress middleware: auto-deflate responses
+- Cache headers: 1 year for media files
+- Range requests: 206 Partial Content support
+
+IMAGE PROCESSING:
+- Queue-based: capacity 100, single worker
+- Lazy generation: thumbnail + web variants only when needed
+- Quality settings: 90%, 82%, 80%, 78% by preset
+- Formats: Original + WebP + AVIF (3x per preset = 9 variants per image)
+- Blocking task pool: CPU-bound image work isolated
+
+ASYNC/PARALLELISM:
+- Health monitor: background task every 30 seconds
+- Access logging: fire-and-forget async task
+- Image processing: single dedicated worker + blocking pool
+- Storage node selection: queries ordered by available_bytes DESC
+
+DEDUPLICATION:
+- Content-addressed by SHA256
+- One file_locations record per node
+- Massive storage savings for duplicate content
+- Lookup cache reduces DB queries
+
+================================================================================
+ARCHITECTURAL CONCERNS
+================================================================================
+
+ISSUE 1: Distributed Transaction Problem
+├─ Scenario: Upload succeeds on storage node but fails to insert metadata
+├─ Result: Orphaned chunk (wasted storage)
+├─ Severity: MEDIUM (data loss, not security)
+├─ Fix: Idempotent IDs + retry logic + cleanup job
+
+ISSUE 2: Unencrypted Inter-Service Communication
+├─ Scenario: Origin-to-storage calls over HTTP
+├─ Result: MITM attack can intercept/modify files
+├─ Severity: CRITICAL (data breach)
+├─ Fix: Enable TLS + HMAC-SHA256 request signatures
+
+ISSUE 3: Single Origin Server
+├─ Scenario: Origin server goes down
+├─ Result: Entire service unavailable (no fallback)
+├─ Severity: CRITICAL (availability)
+├─ Fix: Multi-instance behind load balancer + DB replication
+
+ISSUE 4: Token Revocation Delay
+├─ Scenario: User logs out at 12:00, attacker steals token at 12:05
+├─ Result: 15 minute window to abuse token
+├─ Severity: HIGH (compromise window)
+├─ Fix: Token blacklist cache + shorter TTL
+
+ISSUE 5: Sub-Optimal Storage Node Selection
+├─ Current: Ordered by disk_available_bytes DESC only
+├─ Missing: Latency, error rate, geographic region
+├─ Severity: LOW (performance, not security)
+├─ Fix: Track metrics, use weighted selection
+
+ISSUE 6: No Image Processing Status
+├─ Scenario: User uploads image, requests variant 2 seconds later
+├─ Result: 404 or timeout (variants not ready)
+├─ Severity: MEDIUM (UX issue)
+├─ Fix: 202 Accepted response + status endpoint
+
+ISSUE 7: No Download Rate Limiting
+├─ Scenario: Attacker requests same file millions of times
+├─ Result: Bandwidth hogging, DoS possibility
+├─ Severity: MEDIUM (availability)
+├─ Fix: Per-user bandwidth quotas enforcement
+
+ISSUE 8: Concurrent Upload Race Condition
+├─ Scenario: Two clients upload identical file simultaneously
+├─ Result: Duplicate file records, metadata inconsistency
+├─ Severity: MEDIUM (data integrity)
+├─ Fix: Unique constraint on (owner_id, checksum, created_at)
+
+================================================================================
+RECOMMENDED ACTIONS
+================================================================================
+
+BEFORE PRODUCTION (Priority 1 - Security):
+[ ] Enable HTTPS for origin server (reverse proxy or rustls)
+[ ] Implement TLS between origin and storage nodes
+[ ] Add HMAC-SHA256 signing to storage node requests
+[ ] Implement token blacklist (in-memory or Redis)
+[ ] Add CSRF protection (SameSite cookies + tokens)
+
+BEFORE PRODUCTION (Priority 2 - Stability):
+[ ] Add distributed transaction support (idempotent IDs)
+[ ] Implement storage node replication (2+ copies per file)
+[ ] Add job queue improvements (dead-letter, retries)
+[ ] Implement image processing status endpoint
+
+LAUNCH PHASE (Priority 3 - Scalability):
+[ ] Multi-instance origin server behind load balancer
+[ ] Database replication (primary-replica)
+[ ] Cache invalidation strategy for multi-origin
+[ ] Enforce user quotas on downloads
+
+MONITORING PHASE (Priority 4 - Operations):
+[ ] Configure Prometheus for metrics collection
+[ ] Add distributed tracing (Jaeger)
+[ ] Implement health check endpoint for origin
+[ ] Set up alerting for critical failures
+
+================================================================================
+LINES OF CODE ESTIMATE
+================================================================================
+
+CDN Origin Server (cdn/):
+├─ handlers/: ~2,000 LOC (auth, files, links, stats)
+├─ core modules: ~1,500 LOC (main, auth, cache, db, models, job_processor)
+└─ Total: ~3,500 LOC
+
+Storage Nodes (cdn-storage/):
+├─ handlers/: ~400 LOC (storage, health, metrics)
+├─ core modules: ~100 LOC (main, disk, range, metrics)
+└─ Total: ~500 LOC
+
+Database (migrations/):
+└─ ~400 LOC SQL
+
+Total: ~4,400 lines of Rust + SQL
+
+================================================================================
