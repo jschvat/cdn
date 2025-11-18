@@ -6,13 +6,14 @@ mod health;
 mod metrics;
 mod prefetch;
 mod stale_cache;
+mod transform;
 
 use actix_web::http::header::{CONTENT_ENCODING, CONTENT_TYPE};
 use actix_web::{web, App, HttpRequest, HttpResponse, HttpServer, Responder};
 use std::sync::Arc;
 use tokio::fs::{self, File as TokioFile};
 use tokio::io::AsyncWriteExt;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use tracing_subscriber::{fmt, EnvFilter};
 
 use coalescer::RequestCoalescer;
@@ -22,6 +23,7 @@ use health::HealthMonitor;
 use metrics::EdgeMetrics;
 use prefetch::PrefetchWorker;
 use stale_cache::{CacheStatus, StaleCacheManager};
+use transform::{ImageProcessor, TransformParams};
 
 async fn get_file(
     req: HttpRequest,
@@ -37,6 +39,35 @@ async fn get_file(
         return HttpResponse::BadRequest().body("Invalid path");
     }
 
+    // Parse transformation parameters from query string
+    let query_string = req.query_string();
+    let transform_params = if !query_string.is_empty() {
+        TransformParams::from_query(query_string)
+    } else {
+        TransformParams {
+            w: None,
+            h: None,
+            f: None,
+            q: None,
+            fit: None,
+            ar: None,
+        }
+    };
+
+    // Check if this is a transformable image and transformations are requested
+    let is_image = path.ends_with(".jpg") || path.ends_with(".jpeg") ||
+                    path.ends_with(".png") || path.ends_with(".webp") ||
+                    path.ends_with(".gif") || path.ends_with(".avif");
+
+    if is_image && transform_params.has_transformations() {
+        // Handle on-demand transformation
+        return handle_transformed_image(
+            req, config, metrics, stale_cache, coalescer,
+            path, transform_params
+        ).await;
+    }
+
+    // No transformations - serve original file normally
     let cache_path = config.cache_dir.join(path);
 
     // Check cache status (fresh/stale/miss)
@@ -87,6 +118,174 @@ async fn get_file(
             metrics.record_cache_miss();
 
             fetch_with_coalescing(&config, &coalescer, &stale_cache, path, &req, &cache_path).await
+        }
+    }
+}
+
+/// Handle on-demand image transformation
+async fn handle_transformed_image(
+    req: HttpRequest,
+    config: web::Data<Arc<AppConfig>>,
+    metrics: web::Data<Arc<EdgeMetrics>>,
+    stale_cache: web::Data<Arc<StaleCacheManager>>,
+    coalescer: web::Data<Arc<RequestCoalescer>>,
+    path: &str,
+    transform_params: TransformParams,
+) -> HttpResponse {
+    // Create cache key for transformed variant
+    let cache_key = format!("{}?{}", path, transform_params.cache_key());
+    let variant_cache_path = config.cache_dir.join(&cache_key);
+
+    info!("Transformation requested for {}: {:?}", path, transform_params);
+
+    // Check if transformed variant is already cached
+    let cache_status = stale_cache.check_status(&cache_key, &variant_cache_path);
+
+    match cache_status {
+        CacheStatus::Fresh => {
+            info!("Transformed variant cache HIT (fresh): {}", cache_key);
+            metrics.record_cache_hit();
+            return serve_cached_file(&req, &variant_cache_path, &cache_key, &stale_cache).await;
+        }
+        _ => {}
+    }
+
+    // Cache miss - need to generate variant
+    info!("Transformed variant cache MISS, generating: {}", cache_key);
+    metrics.record_cache_miss();
+
+    // Fetch original image from origin
+    let original_path = config.cache_dir.join(path);
+    let original_bytes = if original_path.exists() {
+        // Original is cached locally
+        match fs::read(&original_path).await {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                error!("Failed to read cached original: {}", e);
+                return HttpResponse::InternalServerError().finish();
+            }
+        }
+    } else {
+        // Fetch original from origin
+        let origin_url = format!("{}/media/{}", config.origin_url, path);
+        let client = config.get_http_client();
+
+        match client.get(&origin_url).send().await {
+            Ok(response) if response.status().is_success() => {
+                match response.bytes().await {
+                    Ok(bytes) => {
+                        // Cache the original
+                        if let Some(parent) = original_path.parent() {
+                            let _ = fs::create_dir_all(parent).await;
+                        }
+                        let _ = fs::write(&original_path, &bytes).await;
+                        bytes.to_vec()
+                    }
+                    Err(e) => {
+                        error!("Failed to read origin response: {}", e);
+                        return HttpResponse::InternalServerError().finish();
+                    }
+                }
+            }
+            Ok(response) => {
+                warn!("Origin returned non-success: {}", response.status());
+                return HttpResponse::build(response.status()).finish();
+            }
+            Err(e) => {
+                error!("Failed to fetch from origin: {}", e);
+                return HttpResponse::BadGateway().finish();
+            }
+        }
+    };
+
+    // Process the image
+    let processed_bytes = match ImageProcessor::process(&original_bytes, &transform_params, None) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            error!("Image processing failed: {}", e);
+            return HttpResponse::InternalServerError().body(format!("Image processing failed: {}", e));
+        }
+    };
+
+    // Cache the processed variant locally
+    if let Some(parent) = variant_cache_path.parent() {
+        let _ = fs::create_dir_all(parent).await;
+    }
+
+    if let Err(e) = fs::write(&variant_cache_path, &processed_bytes).await {
+        error!("Failed to cache processed variant: {}", e);
+    } else {
+        stale_cache.register_cache(cache_key.clone(), variant_cache_path.clone());
+        info!("Cached processed variant: {}", cache_key);
+    }
+
+    // Send processed variant to nearest storage server for caching
+    // This runs in background so we don't block the response
+    let config_clone = config.clone();
+    let processed_clone = processed_bytes.clone();
+    let cache_key_clone = cache_key.clone();
+    tokio::spawn(async move {
+        if let Err(e) = send_variant_to_storage(&config_clone, &cache_key_clone, processed_clone).await {
+            warn!("Failed to send variant to storage: {}", e);
+        }
+    });
+
+    // Serve the processed image
+    let mime_type = ImageProcessor::mime_type_for_format(&transform_params.f);
+
+    // Apply compression if beneficial
+    let compression = select_compression(req.headers(), Some(mime_type), processed_bytes.len());
+    let (compressed_data, final_compression, was_compressed) =
+        compress_if_beneficial(&processed_bytes, compression);
+
+    let mut response = HttpResponse::Ok();
+    response.insert_header((CONTENT_TYPE, mime_type));
+
+    if was_compressed {
+        response.insert_header((CONTENT_ENCODING, final_compression.as_str()));
+    }
+
+    response.body(compressed_data)
+}
+
+/// Send processed variant to nearest storage server for caching
+async fn send_variant_to_storage(
+    config: &AppConfig,
+    cache_key: &str,
+    data: Vec<u8>,
+) -> Result<(), String> {
+    // TODO: Query service registry for nearest storage node based on latency
+    // For now, use configured storage nodes if available
+    let storage_nodes: Vec<String> = std::env::var("STORAGE_NODES")
+        .unwrap_or_default()
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    if storage_nodes.is_empty() {
+        return Ok(()); // No storage nodes configured
+    }
+
+    // Use first storage node for now (TODO: implement latency-based selection)
+    let storage_url = &storage_nodes[0];
+    let upload_url = format!("{}/variants/{}", storage_url, cache_key);
+
+    let client = config.get_http_client();
+    match client.put(&upload_url)
+        .body(data)
+        .send()
+        .await
+    {
+        Ok(response) if response.status().is_success() => {
+            info!("Successfully sent variant to storage: {}", cache_key);
+            Ok(())
+        }
+        Ok(response) => {
+            Err(format!("Storage returned: {}", response.status()))
+        }
+        Err(e) => {
+            Err(format!("Failed to send to storage: {}", e))
         }
     }
 }

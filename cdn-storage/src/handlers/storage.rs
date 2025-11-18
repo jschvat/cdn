@@ -241,3 +241,130 @@ pub async fn delete_chunk(checksum: web::Path<String>, config: web::Data<AppConf
         }
     }
 }
+
+/// Store a processed image variant
+/// Variants are stored in a separate 'variants' subdirectory
+pub async fn put_variant(
+    variant_key: web::Path<String>,
+    body: web::Bytes,
+    config: web::Data<AppConfig>,
+) -> impl Responder {
+    {
+        let mut metrics = config.metrics.lock().unwrap();
+        metrics.total_requests += 1;
+        metrics.put_requests += 1;
+    }
+
+    let variant_key_str = variant_key.into_inner();
+
+    // Sanitize variant key
+    if variant_key_str.contains("..") || variant_key_str.starts_with('/') {
+        let mut metrics = config.metrics.lock().unwrap();
+        metrics.errors += 1;
+        return HttpResponse::BadRequest().body("Invalid variant key");
+    }
+
+    // Store variants in a separate subdirectory
+    let variants_dir = config.storage_dir.join("variants");
+    let file_path = variants_dir.join(&variant_key_str);
+
+    info!("Storing variant: {}", variant_key_str);
+
+    // Check if variant already exists
+    if file_path.exists() {
+        info!("Variant already exists: {}", variant_key_str);
+        return HttpResponse::Ok().finish();
+    }
+
+    // Check disk space
+    if let Ok((_, available, _, usage)) = get_disk_stats(&config.storage_dir) {
+        if usage > 95.0 || available < 100 * 1024 * 1024 {
+            let mut metrics = config.metrics.lock().unwrap();
+            metrics.errors += 1;
+            return HttpResponse::InsufficientStorage().body("Storage node is full");
+        }
+    }
+
+    // Create parent directories
+    if let Some(parent) = file_path.parent() {
+        if let Err(e) = fs::create_dir_all(parent).await {
+            error!("Failed to create variant directory: {}", e);
+            let mut metrics = config.metrics.lock().unwrap();
+            metrics.errors += 1;
+            return HttpResponse::InternalServerError().finish();
+        }
+    }
+
+    // Write variant to disk
+    match fs::write(&file_path, &body).await {
+        Ok(_) => {
+            let mut metrics = config.metrics.lock().unwrap();
+            metrics.total_bytes_stored += body.len() as u64;
+            info!("Stored variant: {} ({} bytes)", variant_key_str, body.len());
+            HttpResponse::Ok().finish()
+        }
+        Err(e) => {
+            error!("Failed to write variant: {}", e);
+            let mut metrics = config.metrics.lock().unwrap();
+            metrics.errors += 1;
+            HttpResponse::InternalServerError().finish()
+        }
+    }
+}
+
+/// Retrieve a processed image variant
+pub async fn get_variant(
+    variant_key: web::Path<String>,
+    config: web::Data<AppConfig>,
+    req: actix_web::HttpRequest,
+) -> impl Responder {
+    {
+        let mut metrics = config.metrics.lock().unwrap();
+        metrics.total_requests += 1;
+        metrics.get_requests += 1;
+    }
+
+    let variant_key_str = variant_key.into_inner();
+
+    // Sanitize variant key
+    if variant_key_str.contains("..") || variant_key_str.starts_with('/') {
+        let mut metrics = config.metrics.lock().unwrap();
+        metrics.errors += 1;
+        return HttpResponse::BadRequest().body("Invalid variant key");
+    }
+
+    let variants_dir = config.storage_dir.join("variants");
+    let file_path = variants_dir.join(&variant_key_str);
+
+    // Check if variant exists
+    if !file_path.exists() {
+        return HttpResponse::NotFound().finish();
+    }
+
+    // Get file metadata
+    let metadata = match tokio::fs::metadata(&file_path).await {
+        Ok(m) => m,
+        Err(_) => return HttpResponse::NotFound().finish(),
+    };
+
+    let file_size = metadata.len();
+
+    // Update metrics
+    {
+        let mut metrics = config.metrics.lock().unwrap();
+        metrics.total_bytes_served += file_size;
+    }
+
+    // Serve the variant file
+    match actix_files::NamedFile::open(file_path) {
+        Ok(mut nf) => {
+            nf = nf.use_etag(true).use_last_modified(true);
+            nf.into_response(&req)
+        }
+        Err(_) => {
+            let mut metrics = config.metrics.lock().unwrap();
+            metrics.errors += 1;
+            HttpResponse::NotFound().finish()
+        }
+    }
+}

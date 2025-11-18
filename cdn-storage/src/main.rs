@@ -91,6 +91,8 @@ async fn main() -> std::io::Result<()> {
             .route("/chunks/{checksum}", web::put().to(handlers::put_chunk))
             .route("/chunks/{checksum}", web::get().to(handlers::get_chunk))
             .route("/chunks/{checksum}", web::delete().to(handlers::delete_chunk))
+            .route("/variants/{tail:.*}", web::put().to(handlers::put_variant))
+            .route("/variants/{tail:.*}", web::get().to(handlers::get_variant))
     });
 
     if use_tls {
