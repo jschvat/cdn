@@ -3,6 +3,7 @@ mod coalescer;
 mod compression;
 mod config;
 mod health;
+mod latency;
 mod metrics;
 mod prefetch;
 mod stale_cache;
@@ -20,6 +21,7 @@ use coalescer::RequestCoalescer;
 use compression::{compress_if_beneficial, select_compression};
 use config::AppConfig;
 use health::HealthMonitor;
+use latency::LatencyMonitor;
 use metrics::EdgeMetrics;
 use prefetch::PrefetchWorker;
 use stale_cache::{CacheStatus, StaleCacheManager};
@@ -61,8 +63,11 @@ async fn get_file(
 
     if is_image && transform_params.has_transformations() {
         // Handle on-demand transformation
+        let latency_monitor = req.app_data::<web::Data<Arc<LatencyMonitor>>>()
+            .expect("LatencyMonitor not found in app_data");
         return handle_transformed_image(
             req, config, metrics, stale_cache, coalescer,
+            latency_monitor.clone(),
             path, transform_params
         ).await;
     }
@@ -129,6 +134,7 @@ async fn handle_transformed_image(
     metrics: web::Data<Arc<EdgeMetrics>>,
     stale_cache: web::Data<Arc<StaleCacheManager>>,
     coalescer: web::Data<Arc<RequestCoalescer>>,
+    latency_monitor: web::Data<Arc<LatencyMonitor>>,
     path: &str,
     transform_params: TransformParams,
 ) -> HttpResponse {
@@ -224,8 +230,9 @@ async fn handle_transformed_image(
     let config_clone = config.clone();
     let processed_clone = processed_bytes.clone();
     let cache_key_clone = cache_key.clone();
+    let latency_clone = latency_monitor.clone();
     tokio::spawn(async move {
-        if let Err(e) = send_variant_to_storage(&config_clone, &cache_key_clone, processed_clone).await {
+        if let Err(e) = send_variant_to_storage(&config_clone, &cache_key_clone, processed_clone, &latency_clone).await {
             warn!("Failed to send variant to storage: {}", e);
         }
     });
@@ -249,13 +256,13 @@ async fn handle_transformed_image(
 }
 
 /// Send processed variant to nearest storage server for caching
+/// Uses latency-based selection to choose the fastest storage node
 async fn send_variant_to_storage(
     config: &AppConfig,
     cache_key: &str,
     data: Vec<u8>,
+    latency_monitor: &Arc<LatencyMonitor>,
 ) -> Result<(), String> {
-    // TODO: Query service registry for nearest storage node based on latency
-    // For now, use configured storage nodes if available
     let storage_nodes: Vec<String> = std::env::var("STORAGE_NODES")
         .unwrap_or_default()
         .split(',')
@@ -267,8 +274,22 @@ async fn send_variant_to_storage(
         return Ok(()); // No storage nodes configured
     }
 
-    // Use first storage node for now (TODO: implement latency-based selection)
-    let storage_url = &storage_nodes[0];
+    // Select nearest storage node based on latency
+    let storage_url = if storage_nodes.len() > 1 {
+        match latency_monitor.select_nearest_storage(&storage_nodes).await {
+            Some((url, latency)) => {
+                info!("Selected storage {} ({}ms latency) for variant {}", url, latency, cache_key);
+                url
+            }
+            None => {
+                warn!("Latency-based selection failed, using first storage node");
+                storage_nodes[0].clone()
+            }
+        }
+    } else {
+        storage_nodes[0].clone()
+    };
+
     let upload_url = format!("{}/variants/{}", storage_url, cache_key);
 
     let client = config.get_http_client();
@@ -278,7 +299,7 @@ async fn send_variant_to_storage(
         .await
     {
         Ok(response) if response.status().is_success() => {
-            info!("Successfully sent variant to storage: {}", cache_key);
+            info!("Successfully sent variant to storage: {} -> {}", cache_key, storage_url);
             Ok(())
         }
         Ok(response) => {
@@ -715,6 +736,25 @@ async fn main() -> std::io::Result<()> {
     // Initialize request coalescer
     let coalescer = Arc::new(RequestCoalescer::new());
 
+    // Initialize latency monitor (5 min cache TTL)
+    let latency_monitor = Arc::new(LatencyMonitor::new(300));
+
+    // Start latency monitoring worker for storage nodes
+    let storage_nodes: Vec<String> = std::env::var("STORAGE_NODES")
+        .unwrap_or_default()
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    if !storage_nodes.is_empty() {
+        info!("Starting latency monitor for {} storage nodes", storage_nodes.len());
+        let latency_worker = latency_monitor.clone();
+        tokio::spawn(async move {
+            latency_worker.run_refresh_worker(storage_nodes, 60).await; // Refresh every 60s
+        });
+    }
+
     // Start cache cleanup worker
     let cleanup_config = config.clone();
     tokio::spawn(run_cache_cleanup_worker(cleanup_config));
@@ -798,6 +838,7 @@ async fn main() -> std::io::Result<()> {
             .app_data(web::Data::new(metrics.clone()))
             .app_data(web::Data::new(stale_cache.clone()))
             .app_data(web::Data::new(coalescer.clone()))
+            .app_data(web::Data::new(latency_monitor.clone()))
             .route("/media/{tail:.*}", web::get().to(get_file))
             .route("/cache-invalidate", web::post().to(invalidate_cache))
             .route("/push-file/{tail:.*}", web::put().to(push_file))
