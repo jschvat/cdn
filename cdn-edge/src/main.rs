@@ -66,7 +66,7 @@ async fn get_file(
         let latency_monitor = req.app_data::<web::Data<Arc<LatencyMonitor>>>()
             .expect("LatencyMonitor not found in app_data");
         return handle_transformed_image(
-            req, config, metrics, stale_cache, coalescer,
+            &req, config, metrics, stale_cache, coalescer,
             latency_monitor.clone(),
             path, transform_params
         ).await;
@@ -129,11 +129,11 @@ async fn get_file(
 
 /// Handle on-demand image transformation
 async fn handle_transformed_image(
-    req: HttpRequest,
+    req: &HttpRequest,
     config: web::Data<Arc<AppConfig>>,
     metrics: web::Data<Arc<EdgeMetrics>>,
     stale_cache: web::Data<Arc<StaleCacheManager>>,
-    coalescer: web::Data<Arc<RequestCoalescer>>,
+    _coalescer: web::Data<Arc<RequestCoalescer>>,
     latency_monitor: web::Data<Arc<LatencyMonitor>>,
     path: &str,
     transform_params: TransformParams,
@@ -151,7 +151,7 @@ async fn handle_transformed_image(
         CacheStatus::Fresh => {
             info!("Transformed variant cache HIT (fresh): {}", cache_key);
             metrics.record_cache_hit();
-            return serve_cached_file(&req, &variant_cache_path, &cache_key, &stale_cache).await;
+            return serve_cached_file(req, &variant_cache_path, &cache_key, &stale_cache).await;
         }
         _ => {}
     }
