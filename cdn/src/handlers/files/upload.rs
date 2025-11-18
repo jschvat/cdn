@@ -170,19 +170,14 @@ pub async fn upload_file(
             Ok(file) => {
                 let checksum = file.checksum.clone();
                 let storage_node = storage_node_url.clone();
-                let file_clone = file.clone();
-                let job_processor_clone = job_processor.clone();
                 let notification_service_clone = notification_service.clone();
 
+                // Publish upload notification (but NO pre-generation!)
+                // Variants are now generated on-demand at edge servers
                 tokio::spawn(async move {
                     notification_service_clone.publish(notification::Event::FileUploaded { checksum, storage_node }).await;
-
-                    if let Some(mime) = mime_type {
-                        if mime.type_() == "image" {
-                            job_processor_clone.submit(Job::ProcessImage { file: file_clone }).await;
-                        }
-                    }
                 });
+
                 inserted_files.push(file);
             }
             Err(e) => {
