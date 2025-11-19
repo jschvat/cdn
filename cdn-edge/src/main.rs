@@ -56,13 +56,10 @@ async fn get_file(
         }
     };
 
-    // Check if this is a transformable image and transformations are requested
-    let is_image = path.ends_with(".jpg") || path.ends_with(".jpeg") ||
-                    path.ends_with(".png") || path.ends_with(".webp") ||
-                    path.ends_with(".gif") || path.ends_with(".avif");
-
-    if is_image && transform_params.has_transformations() {
-        // Handle on-demand transformation
+    // Check if transformations are requested
+    // We'll determine if it's an image by checking the file's content-type after fetching
+    if transform_params.has_transformations() {
+        // Handle potential on-demand transformation
         let latency_monitor = req.app_data::<web::Data<Arc<LatencyMonitor>>>()
             .expect("LatencyMonitor not found in app_data");
         return handle_transformed_image(
@@ -203,6 +200,17 @@ async fn handle_transformed_image(
             }
         }
     };
+
+    // Detect if this is actually an image by trying to decode it
+    let is_valid_image = image::ImageReader::new(std::io::Cursor::new(&original_bytes))
+        .with_guessed_format()
+        .map(|reader| reader.decode().is_ok())
+        .unwrap_or(false);
+
+    if !is_valid_image {
+        warn!("Transformation requested for non-image file: {}", path);
+        return HttpResponse::BadRequest().body("Transformations can only be applied to image files");
+    }
 
     // Process the image
     let processed_bytes = match ImageProcessor::process(&original_bytes, &transform_params, None) {
