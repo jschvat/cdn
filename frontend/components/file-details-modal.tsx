@@ -3,7 +3,7 @@
 import { useEffect, useState } from "react";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "./ui/dialog";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "./ui/select";
-import { api, FileMetadata, ImageVariant, ShortLink } from "@/lib/api";
+import { api, FileMetadata, ImageVariant, ShortLink, EDGE_BASE_URL } from "@/lib/api";
 import {
   Copy,
   Check,
@@ -53,6 +53,12 @@ export function FileDetailsModal({
     if (!file) return;
     setLoadingVariants(true);
 
+    // Extract the path from cdn_url and use edge server for transformations
+    // cdn_url format: http://localhost:8080/media/checksum
+    // edge_url format: http://localhost:8081/media/checksum?transformations
+    const urlPath = new URL(file.cdn_url).pathname; // Extract /media/checksum
+    const edgeBaseUrl = `${EDGE_BASE_URL}${urlPath}`;
+
     // Generate dynamic transformation URLs instead of fetching pre-generated variants
     // These will be created on-demand when first accessed
     const dynamicVariants: ImageVariant[] = [
@@ -60,7 +66,7 @@ export function FileDetailsModal({
         file_id: file.id,
         kind: "thumbnail",
         label: "Thumbnail 200x200",
-        filepath: `${file.cdn_url}?w=200&h=200&f=webp&q=80&fit=crop`,
+        filepath: `${edgeBaseUrl}?w=200&h=200&f=webp&q=80&fit=crop`,
         width: 200,
         height: 200,
         mime: "image/webp",
@@ -69,7 +75,7 @@ export function FileDetailsModal({
         file_id: file.id,
         kind: "web",
         label: "Web 800px",
-        filepath: `${file.cdn_url}?w=800&f=webp&q=80`,
+        filepath: `${edgeBaseUrl}?w=800&f=webp&q=80`,
         width: 800,
         height: 0,
         mime: "image/webp",
@@ -78,7 +84,7 @@ export function FileDetailsModal({
         file_id: file.id,
         kind: "web",
         label: "Web 1920px",
-        filepath: `${file.cdn_url}?w=1920&f=webp&q=85`,
+        filepath: `${edgeBaseUrl}?w=1920&f=webp&q=85`,
         width: 1920,
         height: 0,
         mime: "image/webp",
@@ -87,7 +93,7 @@ export function FileDetailsModal({
         file_id: file.id,
         kind: "avif",
         label: "AVIF 400x400",
-        filepath: `${file.cdn_url}?w=400&h=400&f=avif&q=50&fit=contain`,
+        filepath: `${edgeBaseUrl}?w=400&h=400&f=avif&q=50&fit=contain`,
         width: 400,
         height: 400,
         mime: "image/avif",
@@ -96,7 +102,7 @@ export function FileDetailsModal({
         file_id: file.id,
         kind: "avif",
         label: "AVIF 1920px",
-        filepath: `${file.cdn_url}?w=1920&f=avif&q=60`,
+        filepath: `${edgeBaseUrl}?w=1920&f=avif&q=60`,
         width: 1920,
         height: 0,
         mime: "image/avif",

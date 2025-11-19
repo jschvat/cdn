@@ -1,4 +1,5 @@
 const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8080';
+const EDGE_BASE_URL = process.env.NEXT_PUBLIC_EDGE_URL || 'http://localhost:8081';
 
 export interface FileMetadata {
   id: number;
@@ -218,3 +219,4 @@ class ApiClient {
 }
 
 export const api = new ApiClient();
+export { EDGE_BASE_URL };

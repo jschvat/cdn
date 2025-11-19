@@ -255,6 +255,7 @@ async fn handle_transformed_image(
 
     let mut response = HttpResponse::Ok();
     response.insert_header((CONTENT_TYPE, mime_type));
+    response.insert_header(("Content-Disposition", "inline"));
 
     if was_compressed {
         response.insert_header((CONTENT_ENCODING, final_compression.as_str()));
