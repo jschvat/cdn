@@ -57,48 +57,49 @@ export function FileDetailsModal({
     // These will be created on-demand when first accessed
     const dynamicVariants: ImageVariant[] = [
       {
-        id: 1,
         file_id: file.id,
-        variant_type: "thumbnail",
-        path: `${file.filepath}?w=200&h=200&f=webp&q=80&fit=crop`,
+        kind: "thumbnail",
+        label: "Thumbnail 200x200",
+        filepath: `${file.cdn_url}?w=200&h=200&f=webp&q=80&fit=crop`,
         width: 200,
         height: 200,
-        format: "webp",
-        file_size: null,
-        created_at: new Date().toISOString(),
+        mime: "image/webp",
       },
       {
-        id: 2,
         file_id: file.id,
-        variant_type: "web-800",
-        path: `${file.filepath}?w=800&f=webp&q=80`,
+        kind: "web",
+        label: "Web 800px",
+        filepath: `${file.cdn_url}?w=800&f=webp&q=80`,
         width: 800,
-        height: null,
-        format: "webp",
-        file_size: null,
-        created_at: new Date().toISOString(),
+        height: 0,
+        mime: "image/webp",
       },
       {
-        id: 3,
         file_id: file.id,
-        variant_type: "web-1920",
-        path: `${file.filepath}?w=1920&f=webp&q=85`,
+        kind: "web",
+        label: "Web 1920px",
+        filepath: `${file.cdn_url}?w=1920&f=webp&q=85`,
         width: 1920,
-        height: null,
-        format: "webp",
-        file_size: null,
-        created_at: new Date().toISOString(),
+        height: 0,
+        mime: "image/webp",
       },
       {
-        id: 4,
         file_id: file.id,
-        variant_type: "avif-small",
-        path: `${file.filepath}?w=400&h=400&f=avif&q=50&fit=contain`,
+        kind: "avif",
+        label: "AVIF 400x400",
+        filepath: `${file.cdn_url}?w=400&h=400&f=avif&q=50&fit=contain`,
         width: 400,
         height: 400,
-        format: "avif",
-        file_size: null,
-        created_at: new Date().toISOString(),
+        mime: "image/avif",
+      },
+      {
+        file_id: file.id,
+        kind: "avif",
+        label: "AVIF 1920px",
+        filepath: `${file.cdn_url}?w=1920&f=avif&q=60`,
+        width: 1920,
+        height: 0,
+        mime: "image/avif",
       },
     ];
 
@@ -405,19 +406,50 @@ export function FileDetailsModal({
                   {Object.entries(variantsByKind).map(([kind, kindVariants]) => (
                     <div key={kind}>
                       <h4 className="text-xs font-semibold text-muted-foreground uppercase tracking-wide mb-2">
-                        {kind === "thumbnail" ? "Thumbnail" : kind === "web" ? "Web (JPEG)" : kind.toUpperCase()}
+                        {kind === "thumbnail" ? "Thumbnail" : kind === "web" ? "Web (WebP)" : kind.toUpperCase()}
                       </h4>
-                      <div className="grid grid-cols-2 md:grid-cols-3 gap-2">
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
                         {kindVariants.map((variant, index) => (
                           <div
                             key={index}
                             className="p-3 bg-muted/30 rounded-lg border border-border"
                           >
-                            <div className="text-sm font-medium">{variant.label}</div>
-                            <div className="text-xs text-muted-foreground mt-1">
-                              {variant.width} × {variant.height}
+                            <div className="flex items-start justify-between gap-2 mb-2">
+                              <div className="flex-1 min-w-0">
+                                <div className="text-sm font-medium">{variant.label}</div>
+                                <div className="text-xs text-muted-foreground mt-1">
+                                  {variant.width} × {variant.height > 0 ? variant.height : "auto"}
+                                </div>
+                                <div className="text-xs text-muted-foreground">{variant.mime}</div>
+                              </div>
                             </div>
-                            <div className="text-xs text-muted-foreground">{variant.mime}</div>
+                            <div className="flex gap-2 mt-2">
+                              <button
+                                onClick={() => handleCopyUrl(variant.filepath)}
+                                className="flex-1 inline-flex items-center justify-center gap-1.5 px-2 py-1.5 bg-primary/10 hover:bg-primary/20 text-primary rounded-md transition-colors text-xs font-medium"
+                                title="Copy URL"
+                              >
+                                {copiedUrl === variant.filepath ? (
+                                  <>
+                                    <Check className="w-3 h-3" />
+                                    Copied
+                                  </>
+                                ) : (
+                                  <>
+                                    <Copy className="w-3 h-3" />
+                                    Copy
+                                  </>
+                                )}
+                              </button>
+                              <button
+                                onClick={() => window.open(variant.filepath, "_blank")}
+                                className="flex-1 inline-flex items-center justify-center gap-1.5 px-2 py-1.5 bg-muted hover:bg-muted/80 rounded-md transition-colors text-xs font-medium"
+                                title="Open in new tab"
+                              >
+                                <ExternalLink className="w-3 h-3" />
+                                View
+                              </button>
+                            </div>
                           </div>
                         ))}
                       </div>
