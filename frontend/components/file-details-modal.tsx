@@ -52,16 +52,59 @@ export function FileDetailsModal({
   const loadVariants = async () => {
     if (!file) return;
     setLoadingVariants(true);
-    try {
-      const data = await api.getVariants(file.id);
-      setVariants(data);
-      console.log("Loaded variants:", data);
-    } catch (error) {
-      console.error("Failed to load variants:", error);
-      setVariants([]);
-    } finally {
-      setLoadingVariants(false);
-    }
+
+    // Generate dynamic transformation URLs instead of fetching pre-generated variants
+    // These will be created on-demand when first accessed
+    const dynamicVariants: ImageVariant[] = [
+      {
+        id: 1,
+        file_id: file.id,
+        variant_type: "thumbnail",
+        path: `${file.filepath}?w=200&h=200&f=webp&q=80&fit=crop`,
+        width: 200,
+        height: 200,
+        format: "webp",
+        file_size: null,
+        created_at: new Date().toISOString(),
+      },
+      {
+        id: 2,
+        file_id: file.id,
+        variant_type: "web-800",
+        path: `${file.filepath}?w=800&f=webp&q=80`,
+        width: 800,
+        height: null,
+        format: "webp",
+        file_size: null,
+        created_at: new Date().toISOString(),
+      },
+      {
+        id: 3,
+        file_id: file.id,
+        variant_type: "web-1920",
+        path: `${file.filepath}?w=1920&f=webp&q=85`,
+        width: 1920,
+        height: null,
+        format: "webp",
+        file_size: null,
+        created_at: new Date().toISOString(),
+      },
+      {
+        id: 4,
+        file_id: file.id,
+        variant_type: "avif-small",
+        path: `${file.filepath}?w=400&h=400&f=avif&q=50&fit=contain`,
+        width: 400,
+        height: 400,
+        format: "avif",
+        file_size: null,
+        created_at: new Date().toISOString(),
+      },
+    ];
+
+    setVariants(dynamicVariants);
+    console.log("Generated on-demand transformation URLs:", dynamicVariants);
+    setLoadingVariants(false);
   };
 
   const loadShortLinks = async () => {
@@ -320,10 +363,15 @@ export function FileDetailsModal({
           {isImage && (
             <div>
               <div className="flex items-center justify-between mb-3">
-                <h3 className="text-sm font-semibold flex items-center gap-2">
-                  <Sparkles className="w-4 h-4" />
-                  Image Variants
-                </h3>
+                <div>
+                  <h3 className="text-sm font-semibold flex items-center gap-2">
+                    <Sparkles className="w-4 h-4" />
+                    Image Variants
+                  </h3>
+                  <p className="text-xs text-muted-foreground mt-1">
+                    Generated on-demand when first accessed
+                  </p>
+                </div>
                 <button
                   onClick={loadVariants}
                   disabled={loadingVariants}
