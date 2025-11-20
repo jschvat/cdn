@@ -11,7 +11,7 @@ pub use admin::{get_storage_nodes, get_edge_status};
 pub use auth::{register, login, refresh_token, logout, me};
 // pub use edge::{edge_health_report, get_popular_files, push_file_to_edge, get_edge_status, get_nearest_edge};
 pub use files::{upload_file, list_files, internal_get_file, download_file, update_file, delete_file, list_variants, resolve_best_variant, reprocess_image};
-pub use short_links::{create_short_link, resolve_short_link, list_short_links};
+pub use short_links::{create_short_link, resolve_short_link, list_short_links, resolve_short_link_for_edge};
 pub use stats::{cleanup, get_user_stats, cache_stats, health_check};
 
 // Keep utility functions here for shared use

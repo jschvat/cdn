@@ -183,6 +183,10 @@ async fn main() -> std::io::Result<()> {
                     .route(web::get().to(handlers::list_short_links)),
             )
             .service(
+                web::resource("/api/short-links/resolve/{slug}")
+                    .route(web::get().to(handlers::resolve_short_link_for_edge)),
+            )
+            .service(
                 web::scope("/auth")
                     .wrap(Governor::new(&auth_governor_conf))
                     .route("/register", web::post().to(handlers::register))

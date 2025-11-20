@@ -219,4 +219,4 @@ class ApiClient {
 }
 
 export const api = new ApiClient();
-export { EDGE_BASE_URL };
+export { API_BASE_URL, EDGE_BASE_URL };

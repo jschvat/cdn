@@ -6,6 +6,7 @@ mod health;
 mod latency;
 mod metrics;
 mod prefetch;
+mod short_links;
 mod stale_cache;
 mod transform;
 
@@ -849,6 +850,7 @@ async fn main() -> std::io::Result<()> {
             .app_data(web::Data::new(coalescer.clone()))
             .app_data(web::Data::new(latency_monitor.clone()))
             .route("/media/{tail:.*}", web::get().to(get_file))
+            .route("/s/{slug}", web::get().to(short_links::resolve_short_link))
             .route("/cache-invalidate", web::post().to(invalidate_cache))
             .route("/push-file/{tail:.*}", web::put().to(push_file))
             .route("/health", web::get().to(health_check))

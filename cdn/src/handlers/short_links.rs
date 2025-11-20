@@ -478,3 +478,117 @@ fn generate_slug() -> String {
     slug.truncate(12);
     slug
 }
+
+/// API endpoint for edge servers to resolve a short URL slug to file metadata
+/// This allows edge servers to handle short URLs without serving files directly
+///
+/// Expected to be called by edge servers with ADMIN_TOKEN authentication
+#[derive(serde::Serialize)]
+pub struct ShortLinkResolutionResponse {
+    pub file_id: i32,
+    pub checksum: String,
+    pub filename: String,
+    pub content_type: String,
+    pub visibility: i32,
+}
+
+pub async fn resolve_short_link_for_edge(
+    slug: web::Path<String>,
+    req: HttpRequest,
+    pool: web::Data<Pool<ConnectionManager<PgConnection>>>,
+    config: web::Data<AppConfig>,
+) -> impl Responder {
+    // Authenticate edge server request using admin token
+    let admin_token = match config.admin_token() {
+        Some(token) => token,
+        None => {
+            error!("resolve_short_link_for_edge: ADMIN_TOKEN is not set");
+            return HttpResponse::InternalServerError().finish();
+        }
+    };
+
+    let auth_header = req
+        .headers()
+        .get(actix_web::http::header::AUTHORIZATION)
+        .and_then(|h| h.to_str().ok());
+
+    if auth_header != Some(&format!("Bearer {}", admin_token)) {
+        return HttpResponse::Unauthorized().body("Invalid or missing authentication");
+    }
+
+    let slug_str = slug.into_inner();
+
+    // Resolve slug to file
+    let pool_clone = pool.clone();
+    let result = web::block(move || -> Result<(ShortLink, File), String> {
+        use diesel::prelude::*;
+
+        let mut conn = pool_clone.get().map_err(|e| e.to_string())?;
+
+        // Find short link
+        let link = short_links::table
+            .filter(short_links::slug.eq(&slug_str))
+            .select(ShortLink::as_select())
+            .first::<ShortLink>(&mut conn)
+            .optional()
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "NOT_FOUND".to_string())?;
+
+        // Check if expired
+        if let Some(exp) = link.expires_at {
+            if exp < Utc::now() {
+                return Err("EXPIRED".to_string());
+            }
+        }
+
+        // Get file ID (prioritize variant's file over direct file link)
+        let file_id = if let Some(variant_id) = link.variant_id {
+            let variant = image_variants::table
+                .filter(image_variants::id.eq(variant_id))
+                .select(ImageVariantRecord::as_select())
+                .first::<ImageVariantRecord>(&mut conn)
+                .optional()
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "VARIANT_NOT_FOUND".to_string())?;
+            variant.file_id
+        } else {
+            link.file_id.ok_or_else(|| "INVALID_LINK".to_string())?
+        };
+
+        // Get file metadata
+        let file = files::table
+            .filter(files::id.eq(file_id))
+            .select(File::as_select())
+            .first::<File>(&mut conn)
+            .optional()
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "FILE_NOT_FOUND".to_string())?;
+
+        Ok((link, file))
+    })
+    .await;
+
+    match result {
+        Ok(Ok((_, file))) => {
+            let response = ShortLinkResolutionResponse {
+                file_id: file.id,
+                checksum: file.checksum,
+                filename: file.filename,
+                content_type: file.content_type.unwrap_or_else(|| "application/octet-stream".to_string()),
+                visibility: file.visibility as i32,
+            };
+            HttpResponse::Ok().json(response)
+        }
+        Ok(Err(e)) => {
+            if e == "NOT_FOUND" || e == "FILE_NOT_FOUND" || e == "VARIANT_NOT_FOUND" {
+                HttpResponse::NotFound().body("Short URL not found")
+            } else if e == "EXPIRED" {
+                HttpResponse::Gone().body("Short URL has expired")
+            } else {
+                error!("Error resolving short URL for edge: {}", e);
+                HttpResponse::InternalServerError().body("Failed to resolve short URL")
+            }
+        }
+        Err(_) => HttpResponse::InternalServerError().body("Database error"),
+    }
+}
