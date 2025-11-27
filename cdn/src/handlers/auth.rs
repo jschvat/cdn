@@ -7,6 +7,7 @@ use sha2::Digest;
 use tracing::{error, info, warn};
 
 use crate::auth::{self, UserAuth};
+use crate::logging::{LogCategory, LogLevel};
 use crate::models::{NewRefreshToken, NewUser, RefreshToken, User};
 use crate::types::{AuthResponse, LoginRequest, RefreshRequest, RegisterRequest};
 
@@ -16,16 +17,19 @@ pub async fn register(
     payload: web::Json<RegisterRequest>,
 ) -> impl Responder {
     let email = payload.email.trim().to_lowercase();
+    crate::cdn_log_info!(LogCategory::Auth, "Register attempt: email={}", email);
     info!(email=%email, "register attempt");
 
     // Validate email
     if let Err(e) = auth::validate_email(&email) {
+        crate::cdn_log_warn!(LogCategory::Auth, "Registration rejected - invalid email: {} - {}", email, e);
         warn!(email=%email, error=%e, "registration rejected: invalid email");
         return HttpResponse::BadRequest().body(e);
     }
 
     // Validate password
     if let Err(e) = auth::validate_password(&payload.password) {
+        crate::cdn_log_warn!(LogCategory::Auth, "Registration rejected - invalid password for email: {}", email);
         warn!(email=%email, error=%e, "registration rejected: invalid password");
         return HttpResponse::BadRequest().body(e);
     }
@@ -59,14 +63,17 @@ pub async fn register(
     let user = match user_res {
         Ok(Ok(user)) => user,
         Ok(Err(DieselError::DatabaseError(DatabaseErrorKind::UniqueViolation, _))) => {
+            crate::cdn_log_warn!(LogCategory::Auth, "Registration failed - email already exists: {}", email);
             warn!(email=%email, "registration failed: email already exists");
             return HttpResponse::Conflict().body("Email already exists");
         }
         Ok(Err(err)) => {
+            crate::cdn_log_error!(LogCategory::Auth, "Registration failed - database error for email {}: {}", email, err);
             error!(email=%email, error=%err, "registration failed: database error");
             return HttpResponse::InternalServerError().body("Failed to create user");
         }
         Err(err) => {
+            crate::cdn_log_error!(LogCategory::Auth, "Registration failed - blocking error for email {}: {}", email, err);
             error!(email=%email, error=%err, "registration failed: blocking error");
             return HttpResponse::InternalServerError().body("Blocking error creating user");
         }
@@ -99,6 +106,7 @@ pub async fn register(
             .execute(&mut conn2)
     }).await;
 
+    crate::cdn_log_info!(LogCategory::Auth, "Registration successful: user_id={}, email={}", user.id, email);
     info!(user_id=user.id, email=%email, "registration successful");
 
     HttpResponse::Ok().json(AuthResponse { access_token: access, refresh_token: refresh_raw })
@@ -110,6 +118,7 @@ pub async fn login(
     payload: web::Json<LoginRequest>,
 ) -> impl Responder {
     let email = payload.email.trim().to_lowercase();
+    crate::cdn_log_info!(LogCategory::Auth, "Login attempt: email={}", email);
     info!(email=%email, "login attempt");
 
     let mut conn = match pool.get() {
@@ -131,20 +140,24 @@ pub async fn login(
     let user = match user_res {
         Ok(Ok(user)) => user,
         Ok(Err(DieselError::NotFound)) => {
+            crate::cdn_log_warn!(LogCategory::Auth, "Login failed - user not found: email={}", email);
             warn!(email=%email, "login failed: user not found");
             return HttpResponse::Unauthorized().body("Invalid credentials");
         }
         Ok(Err(err)) => {
+            crate::cdn_log_error!(LogCategory::Auth, "Login failed - database error for email {}: {}", email, err);
             error!(email=%email, error=%err, "login failed: database error");
             return HttpResponse::InternalServerError().body("Failed to load user");
         }
         Err(err) => {
+            crate::cdn_log_error!(LogCategory::Auth, "Login failed - blocking error for email {}: {}", email, err);
             error!(email=%email, error=%err, "login failed: blocking error");
             return HttpResponse::InternalServerError().body("Blocking error loading user");
         }
     };
 
     if !auth::verify_password(&payload.password, &user.password_hash) {
+        crate::cdn_log_warn!(LogCategory::Auth, "Login failed - invalid password: user_id={}, email={}", user.id, email);
         warn!(email=%email, user_id=user.id, "login failed: invalid password");
         return HttpResponse::Unauthorized().body("Invalid credentials");
     }
@@ -188,6 +201,7 @@ pub async fn login(
             .execute(&mut conn2)
     }).await;
 
+    crate::cdn_log_info!(LogCategory::Auth, "Login successful: user_id={}, email={}", user.id, email);
     info!(user_id=user.id, email=%email, "login successful");
 
     HttpResponse::Ok().json(AuthResponse { access_token: access, refresh_token: refresh_raw })

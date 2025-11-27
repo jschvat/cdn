@@ -577,6 +577,7 @@ dependencies = [
  "image",
  "ipnetwork 0.20.0",
  "jsonwebtoken",
+ "lazy_static",
  "mime",
  "mime_guess",
  "moka",

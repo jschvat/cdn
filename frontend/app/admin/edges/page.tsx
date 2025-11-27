@@ -19,6 +19,7 @@ import {
   RefreshCw,
   Send,
   MapPin,
+  ScrollText,
 } from "lucide-react";
 
 export default function EdgeServersPage() {
@@ -369,6 +370,18 @@ export default function EdgeServersPage() {
                             </p>
                           </div>
                         )}
+
+                        <div className="mt-4">
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            onClick={() => router.push(`/admin/logs?category=edge&search=${encodeURIComponent(edge.base_url)}`)}
+                            className="w-full"
+                          >
+                            <ScrollText className="w-4 h-4 mr-2" />
+                            View Server Logs
+                          </Button>
+                        </div>
                       </div>
                     </div>
                   </div>

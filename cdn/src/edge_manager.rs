@@ -2,12 +2,12 @@
 ///
 /// Manages edge servers, their health status, and geographic routing
 
+use crate::logging::LogCategory;
 use dashmap::DashMap;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
-use tracing::info;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GeoLocation {
@@ -94,7 +94,7 @@ impl EdgeManager {
 
     /// Initialize edge servers from configuration
     pub fn init_from_config(&self, edge_urls: Vec<String>) {
-        info!("Initializing {} edge servers from configuration", edge_urls.len());
+        crate::cdn_log_info!(LogCategory::Edge, "Initializing {} edge servers from configuration", edge_urls.len());
 
         for url in &edge_urls {
             let edge_id = Self::extract_edge_id(url);
@@ -129,7 +129,8 @@ impl EdgeManager {
 
     /// Update edge server health status
     pub fn update_health(&self, edge_id: String, health_data: HealthReport) {
-        let geo_location = health_data.geo_location.clone();
+        let geo_location = health_data.geo_location.as_ref()
+            .and_then(|s| GeoLocation::from_string(s));
 
         self.edges
             .entry(edge_id.clone())
@@ -145,7 +146,7 @@ impl EdgeManager {
             .or_insert_with(|| EdgeServerInfo {
                 edge_id: edge_id.clone(),
                 base_url: format!("http://{}", edge_id), // Placeholder
-                geo_location,
+                geo_location: geo_location.clone(),
                 last_heartbeat: SystemTime::now(),
                 cache_hits: health_data.cache_hits,
                 cache_misses: health_data.cache_misses,
@@ -227,16 +228,18 @@ impl EdgeManager {
 
 #[derive(Debug, Deserialize)]
 pub struct HealthReport {
+    pub edge_id: String,
     pub cache_hits: u64,
     pub cache_misses: u64,
     pub cache_hit_rate: f64,
     pub uptime_seconds: u64,
-    pub geo_location: Option<GeoLocation>,
+    pub geo_location: Option<String>,
+    pub status: Option<String>,
 }
 
 /// Background task to check edge server health
 pub async fn run_edge_health_checker(manager: Arc<EdgeManager>) {
-    info!("Edge health checker started");
+    crate::cdn_log_info!(LogCategory::Edge, "Edge health checker started");
     loop {
         tokio::time::sleep(Duration::from_secs(30)).await;
         manager.check_edge_health();

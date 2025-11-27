@@ -74,6 +74,8 @@ where
                     "/api/refresh",
                     "/api/registry/register",
                     "/api/registry/heartbeat",
+                    "/admin/edge-health",
+                    "/admin/popular-files",
                 ];
 
                 if !skip_paths.iter().any(|&p| path.starts_with(p)) {

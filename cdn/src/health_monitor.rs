@@ -1,3 +1,4 @@
+use crate::logging::LogCategory;
 use crate::models::StorageNode;
 use crate::schema::storage_nodes;
 use chrono::Utc;
@@ -5,7 +6,6 @@ use diesel::prelude::*;
 use diesel::r2d2::{ConnectionManager, Pool};
 use serde::Deserialize;
 use std::time::Duration;
-use tracing::{error, info, warn};
 
 const HEALTH_CHECK_INTERVAL_SECS: u64 = 30;
 const HEALTH_CHECK_TIMEOUT_SECS: u64 = 10;
@@ -36,7 +36,7 @@ impl HealthMonitor {
 
     pub fn start(self) {
         tokio::spawn(async move {
-            info!("Storage node health monitor started");
+            crate::cdn_log_info!(LogCategory::Storage, "Storage node health monitor started");
             self.run().await;
         });
     }
@@ -48,7 +48,7 @@ impl HealthMonitor {
             interval.tick().await;
 
             if let Err(e) = self.check_all_nodes().await {
-                error!("Failed to check storage nodes: {}", e);
+                crate::cdn_log_error!(LogCategory::Storage, "Failed to check storage nodes: {}", e);
             }
         }
     }
@@ -70,11 +70,11 @@ impl HealthMonitor {
         };
 
         if nodes.is_empty() {
-            warn!("No storage nodes configured");
+            crate::cdn_log_warn!(LogCategory::Storage, "No storage nodes configured");
             return Ok(());
         }
 
-        info!("Checking health of {} storage node(s)", nodes.len());
+        crate::cdn_log_debug!(LogCategory::Storage, "Checking health of {} storage node(s)", nodes.len());
 
         // Check each node
         for node in nodes {
@@ -84,9 +84,9 @@ impl HealthMonitor {
 
                     if is_healthy != node.is_healthy {
                         if is_healthy {
-                            info!("Storage node {} is now HEALTHY", node.url);
+                            crate::cdn_log_info!(LogCategory::Storage, "Storage node {} is now HEALTHY", node.url);
                         } else {
-                            warn!("Storage node {} is now UNHEALTHY", node.url);
+                            crate::cdn_log_warn!(LogCategory::Storage, "Storage node {} is now UNHEALTHY", node.url);
                         }
                     }
 
@@ -97,17 +97,17 @@ impl HealthMonitor {
                         health.disk_available_bytes.map(|v| v as i64),
                         health.disk_usage_percent.map(|v| v as f32),
                     ).await {
-                        error!("Failed to update health for node {}: {}", node.url, e);
+                        crate::cdn_log_error!(LogCategory::Storage, "Failed to update health for node {}: {}", node.url, e);
                     }
                 }
                 Err(e) => {
-                    warn!("Health check failed for node {}: {}", node.url, e);
+                    crate::cdn_log_warn!(LogCategory::Storage, "Health check failed for node {}: {}", node.url, e);
 
                     // Mark as unhealthy if it was previously healthy
                     if node.is_healthy {
-                        warn!("Marking storage node {} as UNHEALTHY", node.url);
+                        crate::cdn_log_warn!(LogCategory::Storage, "Marking storage node {} as UNHEALTHY", node.url);
                         if let Err(e) = self.update_node_health(node.id, false, None, None, None).await {
-                            error!("Failed to mark node {} as unhealthy: {}", node.url, e);
+                            crate::cdn_log_error!(LogCategory::Storage, "Failed to mark node {} as unhealthy: {}", node.url, e);
                         }
                     }
                 }

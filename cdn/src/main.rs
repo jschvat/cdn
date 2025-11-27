@@ -3,10 +3,12 @@ mod auth;
 mod cache;
 mod csrf;
 mod db;
-// mod edge_manager;  // Temporarily disabled - incomplete implementation
+mod edge_manager;
 mod handlers;
 mod health_monitor;
 mod http_client;
+#[macro_use]
+pub mod logging;
 mod models;
 mod request_signing;
 mod schema;
@@ -101,18 +103,18 @@ async fn main() -> std::io::Result<()> {
     health_monitor.start();
     tracing::info!("Storage node health monitor started");
 
-    // Initialize edge server manager (temporarily disabled)
-    // let edge_manager = edge_manager::EdgeManager::new();
-    // edge_manager.init_from_config(app_config.edge_servers.clone());
-    // tracing::info!("Edge server manager initialized with {} edge servers", app_config.edge_servers.len());
-    //
-    // // Start edge server health checker
-    // let edge_health_checker = edge_manager.clone();
-    // tokio::spawn(async move {
-    //     edge_manager::run_edge_health_checker(edge_health_checker).await;
-    // });
-    //
-    // let edge_manager = web::Data::new(edge_manager);
+    // Initialize edge server manager
+    let edge_manager = edge_manager::EdgeManager::new();
+    edge_manager.init_from_config(app_config.edge_servers.clone());
+    tracing::info!("Edge server manager initialized with {} edge servers", app_config.edge_servers.len());
+
+    // Start edge server health checker
+    let edge_health_checker = edge_manager.clone();
+    tokio::spawn(async move {
+        edge_manager::run_edge_health_checker(edge_health_checker).await;
+    });
+
+    let edge_manager = web::Data::new(edge_manager);
 
     HttpServer::new(move || {
         let app_pool = pool.clone();
@@ -141,7 +143,7 @@ async fn main() -> std::io::Result<()> {
             .app_data(notification_service.clone())
             .app_data(job_processor.clone())
             .app_data(service_registry_data.clone())
-            // .app_data(edge_manager.clone())  // Temporarily disabled
+            .app_data(edge_manager.clone())
             .app_data(payload_cfg.clone())
             .service(
                 web::scope("/upload")
@@ -209,6 +211,8 @@ async fn main() -> std::io::Result<()> {
             .service(web::resource("/admin/reprocess-image/{file_id}").route(web::post().to(handlers::reprocess_image)))
             .service(web::resource("/admin/edge-status").route(web::get().to(handlers::get_edge_status)))
             .service(web::resource("/admin/storage-nodes").route(web::get().to(handlers::get_storage_nodes)))
+            .service(web::resource("/admin/file-distribution").route(web::get().to(handlers::get_file_distribution)))
+            .service(web::resource("/admin/storage-node-files/{storage_url}").route(web::get().to(handlers::get_storage_node_files)))
             // Service registry/discovery endpoints
             .service(
                 web::scope("/api/registry")
@@ -220,11 +224,17 @@ async fn main() -> std::io::Result<()> {
                     .route("/service/{service_id}", web::get().to(handlers::registry::get_service))
                     .route("/service/{service_id}", web::delete().to(handlers::registry::deregister_service))
             )
-            // Edge server routes (temporarily disabled - require edge_manager)
-            // .service(web::resource("/admin/edge-health").route(web::post().to(handlers::edge_health_report)))
-            // .service(web::resource("/admin/popular-files").route(web::get().to(handlers::get_popular_files)))
-            // .service(web::resource("/admin/push-file/{file_id}").route(web::post().to(handlers::push_file_to_edge)))
-            // .service(web::resource("/api/nearest-edge").route(web::get().to(handlers::get_nearest_edge)))
+            // Edge server routes
+            .service(web::resource("/admin/edge-health").route(web::post().to(handlers::edge_health_report)))
+            .service(web::resource("/admin/popular-files").route(web::get().to(handlers::get_popular_files)))
+            .service(web::resource("/admin/push-file/{file_id}").route(web::post().to(handlers::push_file_to_edge)))
+            .service(web::resource("/api/nearest-edge").route(web::get().to(handlers::get_nearest_edge)))
+            // Log management routes
+            .service(web::resource("/admin/logs").route(web::get().to(handlers::get_logs)))
+            .service(web::resource("/admin/logs/category/{category}").route(web::get().to(handlers::get_logs_by_category)))
+            .service(web::resource("/admin/logs/counts").route(web::get().to(handlers::get_log_counts)))
+            .service(web::resource("/admin/logs/config").route(web::get().to(handlers::get_log_config)).route(web::put().to(handlers::update_log_config)))
+            .service(web::resource("/admin/logs/clear").route(web::post().to(handlers::clear_logs)))
             .service(
                 web::scope("/media")
                     .wrap(DefaultHeaders::new().add((CACHE_CONTROL, cache_header_value.clone())))

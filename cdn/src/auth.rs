@@ -94,7 +94,7 @@ pub fn verify_password(password: &str, stored: &str) -> bool {
 #[derive(Serialize, Deserialize)]
 pub struct Claims { pub sub: i32, pub jti: String, pub exp: usize, pub iat: usize }
 
-fn ttl_minutes() -> i64 { env::var("ACCESS_TOKEN_TTL_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(2) }
+fn ttl_minutes() -> i64 { env::var("ACCESS_TOKEN_TTL_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(20160) } // 2 weeks default
 fn refresh_ttl_days() -> i64 { env::var("REFRESH_TOKEN_TTL_DAYS").ok().and_then(|v| v.parse().ok()).unwrap_or(30) }
 
 pub fn mint_access(user_id: i32) -> Result<(String, String, chrono::DateTime<Utc>), String> {
