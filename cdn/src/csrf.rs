@@ -75,6 +75,7 @@ where
                     "/api/registry/register",
                     "/api/registry/heartbeat",
                     "/admin/edge-health",
+                    "/admin/storage-health",
                     "/admin/popular-files",
                 ];
 

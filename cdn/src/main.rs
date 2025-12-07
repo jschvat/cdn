@@ -226,6 +226,7 @@ async fn main() -> std::io::Result<()> {
             )
             // Edge server routes
             .service(web::resource("/admin/edge-health").route(web::post().to(handlers::edge_health_report)))
+            .service(web::resource("/admin/storage-health").route(web::post().to(handlers::storage_health_report)))
             .service(web::resource("/admin/popular-files").route(web::get().to(handlers::get_popular_files)))
             .service(web::resource("/admin/push-file/{file_id}").route(web::post().to(handlers::push_file_to_edge)))
             .service(web::resource("/api/nearest-edge").route(web::get().to(handlers::get_nearest_edge)))

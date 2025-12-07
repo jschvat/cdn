@@ -376,3 +376,55 @@ pub async fn get_nearest_edge(
         }
     }
 }
+
+/// Receive health report from storage server
+#[derive(Deserialize)]
+pub struct StorageHealthReport {
+    pub service_url: String,
+    pub status: String,
+    pub disk_total_bytes: u64,
+    pub disk_available_bytes: u64,
+    pub disk_used_bytes: u64,
+    pub disk_usage_percent: f64,
+    pub total_requests: u64,
+    pub total_bytes_stored: u64,
+    pub total_bytes_served: u64,
+    pub put_requests: u64,
+    pub get_requests: u64,
+    pub delete_requests: u64,
+    pub errors: u64,
+    pub uptime_seconds: i64,
+}
+
+pub async fn storage_health_report(
+    req: HttpRequest,
+    payload: web::Json<StorageHealthReport>,
+) -> impl Responder {
+    let peer_addr = req.peer_addr().map(|a| a.to_string()).unwrap_or_else(|| "unknown".to_string());
+
+    crate::cdn_log_info!(
+        LogCategory::Storage,
+        "Storage health report from {}: status={}, disk_usage={:.1}%, requests={}",
+        payload.service_url,
+        payload.status,
+        payload.disk_usage_percent,
+        payload.total_requests
+    );
+
+    // Log the report details
+    crate::cdn_log_debug!(
+        LogCategory::Storage,
+        "Storage {} metrics: disk={}/{} GB, put={}, get={}, delete={}, errors={}",
+        payload.service_url,
+        payload.disk_used_bytes / (1024 * 1024 * 1024),
+        payload.disk_total_bytes / (1024 * 1024 * 1024),
+        payload.put_requests,
+        payload.get_requests,
+        payload.delete_requests,
+        payload.errors
+    );
+
+    HttpResponse::Ok().json(serde_json::json!({
+        "status": "ok"
+    }))
+}
